@@ -125,6 +125,98 @@ fn atmos_requires_explicit_bitstream_evidence_and_albums_use_tags() {
     ));
 }
 
+#[test]
+fn album_folder_fills_missing_tags_and_keeps_tracks_together() {
+    let probe = json!({
+        "streams": [{
+            "codec_type": "audio",
+            "codec_name": "truehd",
+            "profile": "MLP FBA",
+            "channels": 8,
+            "sample_rate": "48000"
+        }],
+        "format": {
+            "duration": "180.0",
+            "tags": {
+                "ARTIST": "Pink Floyd",
+                "TITLE": "Speak To Me",
+                "track": "1"
+            }
+        }
+    });
+
+    let first_path = Path::new(
+        "/data/media/music-videos/Pink Floyd - The Dark Side Of The Moon (1973)/01 - Speak To Me.mkv"
+    );
+    let (first, _) = scanner::parse_metadata(&probe, first_path).unwrap();
+
+    assert_eq!(first.album, "The Dark Side Of The Moon");
+    assert_eq!(first.artist, "Pink Floyd");
+    assert_eq!(first.album_artist, "Pink Floyd");
+    assert_eq!(first.date, "1973");
+
+    let mut second_probe = probe.clone();
+    second_probe["format"]["tags"]["ARTIST"] = json!("David Gilmour");
+    second_probe["format"]["tags"]["TITLE"] = json!("Breathe");
+    second_probe["format"]["tags"]["track"] = json!("2");
+
+    let second_path = Path::new(
+        "/data/media/music-videos/Pink Floyd - The Dark Side Of The Moon (1973)/02 - Breathe.mkv"
+    );
+    let (second, _) = scanner::parse_metadata(&second_probe, second_path).unwrap();
+
+    assert_eq!(first.album_id, second.album_id);
+    assert_eq!(second.artist, "David Gilmour");
+    assert_eq!(second.album_artist, "Pink Floyd");
+    assert_eq!(second.album, "The Dark Side Of The Moon");
+
+    // DATE_RECORDED should also be recognised when FFprobe supplies it.
+    let mut recorded_probe = probe.clone();
+    recorded_probe["format"]["tags"]["DATE_RECORDED"] = json!("1973");
+    let (recorded, _) = scanner::parse_metadata(&recorded_probe, first_path).unwrap();
+    assert_eq!(recorded.date, "1973");
+
+    // The second folder-name variation in the real library must work too.
+    let oliva_path = Path::new(
+        "/data/media/music-videos/Oliva Dean -Art of Loving/01 - Intro.mkv"
+    );
+    let oliva_probe = probe.clone();
+    let (oliva, _) = scanner::parse_metadata(&oliva_probe, oliva_path).unwrap();
+
+    assert_eq!(oliva.album_artist, "Oliva Dean");
+    assert_eq!(oliva.album, "Art of Loving");
+
+    // Different album folders must remain separate albums.
+    let other_path = Path::new(
+        "/data/media/music-videos/Pink Floyd - Wish You Were Here (1975)/01 - Shine On.mkv"
+    );
+    let (other, _) = scanner::parse_metadata(&probe, other_path).unwrap();
+    assert_ne!(first.album_id, other.album_id);
+
+    // Tagless folders with an artist and album both beginning with "The".
+    let doors_path = Path::new(
+        "/data/media/music-videos/The Doors The Best of the Doors/01. Break On Through.mkv"
+    );
+    let doors_probe = json!({
+        "streams": [{
+            "codec_type": "audio",
+            "codec_name": "truehd",
+            "profile": "MLP FBA",
+            "channels": 8,
+            "sample_rate": "48000"
+        }],
+        "format": {
+            "duration": "180.0",
+            "tags": {"ENCODER": "Lavf62.12.102"}
+        }
+    });
+    let (doors, _) = scanner::parse_metadata(&doors_probe, doors_path).unwrap();
+
+    assert_eq!(doors.artist, "The Doors");
+    assert_eq!(doors.album_artist, "The Doors");
+    assert_eq!(doors.album, "The Best of the Doors");
+}
+
 #[tokio::test]
 async fn standard_mp4_title_wins_and_cached_tracks_are_refreshed_once() {
     let (_root, state, path) = fixture().await;

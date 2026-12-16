@@ -41,7 +41,49 @@ fn ordinal(value: &str) -> u32 {
     value.split('/').next().unwrap_or("").parse().unwrap_or(0)
 }
 
-const METADATA_VERSION: i64 = 1;
+
+fn split_folder_year(album: &str) -> (String, Option<String>) {
+    for (opening, closing) in [('(', ')'), ('[', ']')] {
+        if let Some(without_closing) = album.strip_suffix(closing) {
+            if let Some(index) = without_closing.rfind(opening) {
+                let year = without_closing[index + 1..].trim();
+                if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) {
+                    return (
+                        without_closing[..index].trim().to_owned(),
+                        Some(year.to_owned()),
+                    );
+                }
+            }
+        }
+    }
+    (album.trim().to_owned(), None)
+}
+
+fn folder_album(path: &Path) -> Option<(String, String, Option<String>)> {
+    let folder = path.parent()?.file_name()?.to_string_lossy();
+
+    let (artist, album) = folder
+        .split_once(" - ")
+        .or_else(|| folder.split_once(" -"))
+        .or_else(|| folder.split_once("- "))
+        // Also recognise folders such as "The Doors The Best of the Doors".
+        .or_else(|| {
+            folder.strip_prefix("The ")?;
+            let separator = folder.find(" The ")?;
+            Some(folder.split_at(separator))
+        })?;
+
+    let artist = artist.trim();
+    let (album, year) = split_folder_year(album.trim());
+
+    if artist.is_empty() || album.is_empty() {
+        return None;
+    }
+
+    Some((artist.to_owned(), album, year))
+}
+
+const METADATA_VERSION: i64 = 2;
 
 fn is_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
@@ -85,32 +127,62 @@ pub fn parse_metadata(probe: &Value, path: &Path) -> Result<(Track, Option<u64>)
         .find(|stream| stream["codec_type"] == "audio")
         .context("No audio stream found")?;
     let tags = &probe["format"]["tags"];
+    let folder = folder_album(path);
+    let folder_artist = folder.as_ref().map(|f| f.0.as_str()).unwrap_or("");
+
     let artist = match tag(tags, "artist") {
-        value if value.is_empty() => "Unknown artist".into(),
+        value if value.is_empty() && folder_artist.is_empty() => "Unknown artist".into(),
+        value if value.is_empty() => folder_artist.to_owned(),
         value => value,
     };
+
     let album = match tag(tags, "album") {
-        value if value.is_empty() => "Unknown album".into(),
+        value if value.is_empty() => folder
+            .as_ref()
+            .map(|f| f.1.clone())
+            .unwrap_or_else(|| "Unknown album".into()),
         value => value,
     };
+
     let album_artist = match tag(tags, "album_artist") {
         value if value.is_empty() && tag(tags, "compilation") == "1" => "Various Artists".into(),
+        value if value.is_empty() && !folder_artist.is_empty() => folder_artist.to_owned(),
         value if value.is_empty() => artist.clone(),
         value => value,
     };
-    let date = tag(tags, "date");
+
+    let mut date = tag(tags, "date");
+    if date.is_empty() {
+        date = tag(tags, "date_recorded");
+    }
+    if date.is_empty() {
+        date = folder
+            .as_ref()
+            .and_then(|f| f.2.clone())
+            .unwrap_or_default();
+    }
+
     let release_id = ["musicbrainz_albumid", "UPC", "barcode"]
         .iter()
         .map(|key| tag(tags, key))
         .find(|value| !value.is_empty())
         .unwrap_or_default();
-    let identity = format!(
-        "{}\0{}\0{}\0{}",
-        normalized(&album_artist),
-        normalized(&album),
-        normalized(&date),
-        normalized(&release_id)
-    );
+
+    // A recognised Artist - Album folder provides a stable identity
+    // for all tracks in that folder, despite inconsistent track tags.
+    let identity = match (&folder, path.parent()) {
+        (Some(_), Some(parent)) => {
+            format!("folder\\0{}", normalized(parent.to_string_lossy().as_ref()))
+        }
+        _ => format!(
+            "{}\\0{}\\0{}\\0{}",
+            normalized(&album_artist),
+            normalized(&album),
+            normalized(&date),
+            normalized(&release_id)
+        ),
+    };
+
     let album_id = hex::encode(Sha256::digest(identity.as_bytes()));
     let title = match tag(tags, "title") {
         value if value.is_empty() => path
@@ -182,7 +254,7 @@ pub fn process(program: &str) -> Command {
 async fn probe(state: &AppState, path: &Path) -> Result<Value> {
     let output = tokio::time::timeout(Duration::from_secs(30), process(&state.config.ffprobe)
         .args(["-v", "error", "-show_entries",
-            "stream=index,codec_type,codec_name,profile,sample_rate,channels,bit_rate,duration:stream_disposition=attached_pic:format=duration:format_tags=title,artist,album_artist,album,track,disc,date,compilation,musicbrainz_albumid,UPC,barcode"])
+            "stream=index,codec_type,codec_name,profile,sample_rate,channels,bit_rate,duration:stream_disposition=attached_pic:format=duration:format_tags=title,artist,album_artist,album,track,disc,date,date_recorded,compilation,musicbrainz_albumid,UPC,barcode"])
         .args(["-of", "json"]).arg(path).output()).await??;
     if !output.status.success() {
         bail!(
@@ -252,17 +324,43 @@ async fn fingerprint(path: &Path) -> Result<(i64, i64)> {
 }
 
 fn adjacent_cover(path: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(path.parent()?)
+    let entries = std::fs::read_dir(path.parent()?)
         .ok()?
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .find(|e| {
+        .collect::<Vec<_>>();
+
+    // Prefer conventional album-cover filenames.
+    if let Some(cover) = entries.iter().find(|e| {
+        matches!(
+            e.file_name().to_string_lossy().to_lowercase().as_str(),
+            "cover.jpg" | "cover.jpeg" | "cover.png" | "folder.jpg" | "folder.png"
+        )
+    }) {
+        return Some(cover.path());
+    }
+
+    // Accept a custom filename only when it is the sole image in the folder.
+    let images = entries
+        .iter()
+        .filter(|e| {
             matches!(
-                e.file_name().to_string_lossy().to_lowercase().as_str(),
-                "cover.jpg" | "cover.jpeg" | "cover.png" | "folder.jpg" | "folder.png"
+                e.path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "jpg" | "jpeg" | "png" | "webp"
             )
         })
-        .map(|e| e.path())
+        .collect::<Vec<_>>();
+
+    if images.len() == 1 {
+        Some(images[0].path())
+    } else {
+        None
+    }
 }
 
 async fn cover_stamp(path: &Path) -> String {
@@ -426,7 +524,7 @@ pub async fn scan(state: &AppState) -> Result<usize> {
             e.size == size
                 && e.modified == modified
                 && e.cover_stamp == stamp
-                && (!is_mp4(&path) || e.metadata_version >= METADATA_VERSION)
+                && e.metadata_version >= METADATA_VERSION
         }) {
             let previous = &existing[&key];
             if previous.lyrics_stamp != lyrics_stamp {
@@ -958,3 +1056,43 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
     Ok(changed)
 }
 
+
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::adjacent_cover;
+    use std::{fs, path::Path};
+    use tempfile::tempdir;
+
+    #[test]
+    fn adjacent_cover_accepts_a_single_custom_image_filename() {
+        let dir = tempdir().unwrap();
+        let track = dir.path().join("track.mkv");
+        let cover = dir.path().join("bqMEb.jpg");
+        fs::write(&cover, b"test image").unwrap();
+
+        assert_eq!(adjacent_cover(&track), Some(cover));
+    }
+
+    #[test]
+    fn adjacent_cover_prefers_a_standard_filename() {
+        let dir = tempdir().unwrap();
+        let track = dir.path().join("track.mkv");
+        let standard = dir.path().join("folder.jpg");
+        fs::write(&standard, b"standard").unwrap();
+        fs::write(dir.path().join("other.jpg"), b"other").unwrap();
+
+        assert_eq!(adjacent_cover(&track), Some(standard));
+    }
+
+    #[test]
+    fn adjacent_cover_rejects_multiple_custom_images() {
+        let dir = tempdir().unwrap();
+        let track = dir.path().join("track.mkv");
+        fs::write(dir.path().join("front.jpg"), b"front").unwrap();
+        fs::write(dir.path().join("back.png"), b"back").unwrap();
+
+        assert_eq!(adjacent_cover(&track), None);
+        assert!(Path::new(&track).exists() == false);
+    }
+}

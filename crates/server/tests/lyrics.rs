@@ -37,7 +37,7 @@ async fn fixture() -> (TempDir, AppState, PathBuf) {
         "format": { "duration": "20", "tags": { "title": "A quiet room", "artist": "An artist", "album": "Tagged album" } } }), &audio).unwrap();
     track.id = ID.into();
     let metadata = tokio::fs::metadata(&audio).await.unwrap();
-    sqlx::query("INSERT INTO tracks(id,source_path,file_size,modified_ms,content_hash,metadata,metadata_version) VALUES(?,?,?,?,?,?,1)")
+    sqlx::query("INSERT INTO tracks(id,source_path,file_size,modified_ms,content_hash,metadata,metadata_version) VALUES(?,?,?,?,?,?,2)")
         .bind(ID).bind(audio.to_string_lossy().as_ref()).bind(metadata.len() as i64)
         .bind(metadata.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64)
         .bind("fixture-content-hash").bind(serde_json::to_string(&track).unwrap()).execute(&state.pool).await.unwrap();
