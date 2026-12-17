@@ -162,7 +162,7 @@ async fn start_scan(
     State(state): State<AppState>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let mut status = state.library_scan_status.lock().await;
-    if matches!(*status, LibraryScanStatus::Running) {
+    if matches!(&*status, &LibraryScanStatus::Running) {
         return Ok((StatusCode::ACCEPTED, Json(scan_status_json(&status))));
     }
 
