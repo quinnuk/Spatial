@@ -280,7 +280,7 @@ mod settings_tests {
     }
 
     #[tokio::test]
-    async fn disabling_remote_artwork_clears_only_confirmed_remote_assignments() {
+    async fn remote_artwork_setting_switches_overlay_without_discarding_local_artwork() {
         let directory = tempdir().unwrap();
         let pool = open(directory.path()).await.unwrap();
 
@@ -309,7 +309,7 @@ mod settings_tests {
                 sample_rate: 48000,
                 channels: 6,
                 bitrate: 1,
-                artwork_id: Some("remote-cover".into()),
+                artwork_id: Some("my-local-cover".into()),
             },
             Track {
                 id: "local-track".into(),
@@ -328,26 +328,7 @@ mod settings_tests {
                 sample_rate: 48000,
                 channels: 6,
                 bitrate: 1,
-                artwork_id: Some("my-local-cover".into()),
-            },
-            Track {
-                id: "replaced-track".into(),
-                album_id: "replaced-album".into(),
-                title: "Replaced Track".into(),
-                artist: "Artist".into(),
-                album_artist: "Artist".into(),
-                album: "Replaced Album".into(),
-                date: String::new(),
-                disc_number: 1,
-                track_number: 1,
-                duration: 1.0,
-                codec: "eac3".into(),
-                profile: "test".into(),
-                atmos: true,
-                sample_rate: 48000,
-                channels: 6,
-                bitrate: 1,
-                artwork_id: Some("new-local-cover".into()),
+                artwork_id: Some("second-local-cover".into()),
             },
         ];
 
@@ -367,48 +348,39 @@ mod settings_tests {
             .unwrap();
         }
 
-        for (track_id, artwork_id) in [
-            ("remote-track", "remote-cover"),
-            ("replaced-track", "old-remote-cover"),
-        ] {
-            sqlx::query(
-                "INSERT INTO remote_artwork_assignments (track_id, artwork_id)
-                 VALUES (?, ?)"
-            )
-            .bind(track_id)
-            .bind(artwork_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
+        sqlx::query(
+            "INSERT INTO remote_artwork_assignments (track_id, artwork_id)
+             VALUES ('remote-track', 'remote-cover')"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         assert!(set_remote_artwork_enabled(&pool, false).await.unwrap());
 
         assert_eq!(
-            track(&pool, "remote-track").await.unwrap().unwrap().artwork_id,
-            None,
-            "confirmed remote artwork should be cleared"
-        );
-        assert_eq!(
-            track(&pool, "local-track").await.unwrap().unwrap().artwork_id.as_deref(),
+            track(&pool, "remote-track").await.unwrap().unwrap().artwork_id.as_deref(),
             Some("my-local-cover"),
-            "local artwork must remain"
+            "the original artwork ID must remain stored in track metadata"
+        );
+        let own_library = library(&pool).await.unwrap();
+        assert_eq!(
+            own_library.tracks.iter().find(|item| item.id == "remote-track")
+                .unwrap().artwork_id.as_deref(),
+            Some("my-local-cover"),
+            "own-artwork mode must expose the original local cover"
         );
         assert_eq!(
-            track(&pool, "replaced-track").await.unwrap().unwrap().artwork_id.as_deref(),
-            Some("new-local-cover"),
-            "a local replacement must not be cleared by stale provenance"
+            own_library.tracks.iter().find(|item| item.id == "local-track")
+                .unwrap().artwork_id.as_deref(),
+            Some("second-local-cover")
         );
 
-        assert!(cached_image.is_file(), "cached image files must not be deleted");
-
+        assert!(cached_image.is_file(), "cached remote artwork must remain available");
         let remaining: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM remote_artwork_assignments")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(remaining, 0);
-
+                .fetch_one(&pool).await.unwrap();
+        assert_eq!(remaining, 1, "remote assignments must be retained while disabled");
         assert_eq!(revision(&pool).await.unwrap(), 1);
 
         assert!(
@@ -416,9 +388,18 @@ mod settings_tests {
             "repeating the same setting should not change the library"
         );
         assert_eq!(revision(&pool).await.unwrap(), 1);
-        assert!(!remote_artwork_enabled(&pool, true).await.unwrap());
 
+        assert!(set_remote_artwork_enabled(&pool, true).await.unwrap());
+        assert_eq!(revision(&pool).await.unwrap(), 2);
+        let remote_library = library(&pool).await.unwrap();
+        assert_eq!(
+            remote_library.tracks.iter().find(|item| item.id == "remote-track")
+                .unwrap().artwork_id.as_deref(),
+            Some("remote-cover"),
+            "remote mode must overlay the cached remote cover"
+        );
+
+        assert!(remote_artwork_enabled(&pool, false).await.unwrap());
         pool.close().await;
     }
-
 }
