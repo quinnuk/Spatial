@@ -211,7 +211,7 @@ async fn image_to_portrait(
 /// in SQLite, and concurrent cold requests are limited so a large artists page
 /// does not stampede the free provider.
 pub async fn resolve(state: &AppState, name: &str) -> Result<Option<String>> {
-    if !state.config.remote_artwork {
+    if !state.remote_artwork_is_enabled() {
         return Ok(None);
     }
     let trimmed = name.trim();
@@ -221,16 +221,19 @@ pub async fn resolve(state: &AppState, name: &str) -> Result<Option<String>> {
     let key = artist_key(trimmed);
     let current = now();
     if let Some(cached) = cached_artwork(state, &key, current).await? {
-        return Ok(cached);
+        return Ok(if state.remote_artwork_is_enabled() { cached } else { None });
     }
     let _permit = state
         .artist_requests
         .acquire()
         .await
         .map_err(|_| anyhow::anyhow!("Artist portrait service is unavailable"))?;
+    if !state.remote_artwork_is_enabled() {
+        return Ok(None);
+    }
     // Another request may have resolved this artist while this one queued.
     if let Some(cached) = cached_artwork(state, &key, current).await? {
-        return Ok(cached);
+        return Ok(if state.remote_artwork_is_enabled() { cached } else { None });
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -240,11 +243,23 @@ pub async fn resolve(state: &AppState, name: &str) -> Result<Option<String>> {
             " (https://github.com/im-tesla/Spatial)"
         ))
         .build()?;
+    if !state.remote_artwork_is_enabled() {
+        return Ok(None);
+    }
     let Some(url) = query_portrait(&client, trimmed).await? else {
-        record(state, &key, None, current).await?;
+        if state.remote_artwork_is_enabled() {
+            record(state, &key, None, current).await?;
+        }
         return Ok(None);
     };
-    match image_to_portrait(state, &client, &url).await? {
+    if !state.remote_artwork_is_enabled() {
+        return Ok(None);
+    }
+    let portrait = image_to_portrait(state, &client, &url).await?;
+    if !state.remote_artwork_is_enabled() {
+        return Ok(None);
+    }
+    match portrait {
         Some(artwork) => {
             record(state, &key, Some(&artwork), current).await?;
             Ok(Some(artwork))

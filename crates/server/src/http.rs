@@ -53,6 +53,10 @@ pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/library", get(library))
         .route("/api/events", get(events))
+        .route(
+            "/api/settings/artwork",
+            get(get_artwork_settings).put(update_artwork_settings),
+        )
         .route("/api/tracks/{id}/playback", post(grant))
         .route("/api/tracks/{id}/lyrics", get(lyrics))
         .route("/api/artwork/{id}", get(artwork))
@@ -86,6 +90,53 @@ async fn authorize(State(state): State<AppState>, request: Request, next: Next) 
 
 async fn library(State(state): State<AppState>) -> ApiResult<Json<Library>> {
     Ok(Json(db::library(&state.pool).await?))
+}
+
+async fn get_artwork_settings(
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    let remote_enabled = state.remote_artwork_is_enabled();
+    Json(serde_json::json!({
+        "use_my_own_artwork": !remote_enabled,
+        "remote_artwork_enabled": remote_enabled
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtworkSettingsUpdate {
+    use_my_own_artwork: bool,
+}
+
+async fn update_artwork_settings(
+    State(state): State<AppState>,
+    Json(update): Json<ArtworkSettingsUpdate>,
+) -> ApiResult<Json<serde_json::Value>> {
+    // Serialize preference changes with library scans and album artwork resolution.
+    let _scan_guard = state.scan_lock.lock().await;
+    let previous_enabled = state.remote_artwork_is_enabled();
+    let remote_enabled = !update.use_my_own_artwork;
+
+    state.set_remote_artwork_enabled(remote_enabled);
+
+    let library_changed =
+        match db::set_remote_artwork_enabled(&state.pool, remote_enabled).await {
+            Ok(changed) => changed,
+            Err(error) => {
+                state.set_remote_artwork_enabled(previous_enabled);
+                return Err(error.into());
+            }
+        };
+
+    if library_changed {
+        let revision = db::revision(&state.pool).await?;
+        let _ = state.events.send(revision);
+    }
+
+    Ok(Json(serde_json::json!({
+        "use_my_own_artwork": update.use_my_own_artwork,
+        "remote_artwork_enabled": remote_enabled
+    })))
 }
 
 async fn lyrics(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {

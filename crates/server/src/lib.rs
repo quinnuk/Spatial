@@ -8,7 +8,13 @@ pub mod scanner;
 use anyhow::Result;
 use config::Config;
 use sqlx::SqlitePool;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::{Mutex, Semaphore, broadcast};
 
 #[derive(Clone)]
@@ -20,6 +26,7 @@ pub struct AppState {
     pub events: broadcast::Sender<u64>,
     pub scan_lock: Arc<Mutex<()>>,
     pub artist_requests: Arc<Semaphore>,
+    pub remote_artwork_enabled: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -27,6 +34,8 @@ impl AppState {
         config.validate()?;
         let media_root = tokio::fs::canonicalize(&config.media_dir).await?;
         let pool = db::open(&config.data_dir).await?;
+        let remote_artwork_enabled =
+            db::remote_artwork_enabled(&pool, config.remote_artwork).await?;
         let artwork_root = config.data_dir.join("artwork");
         tokio::fs::create_dir_all(&artwork_root).await?;
         let artwork_root = tokio::fs::canonicalize(artwork_root).await?;
@@ -39,6 +48,15 @@ impl AppState {
             events,
             scan_lock: Arc::new(Mutex::new(())),
             artist_requests: Arc::new(Semaphore::new(3)),
+            remote_artwork_enabled: Arc::new(AtomicBool::new(remote_artwork_enabled)),
         })
+    }
+
+    pub fn remote_artwork_is_enabled(&self) -> bool {
+        self.remote_artwork_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_remote_artwork_enabled(&self, enabled: bool) {
+        self.remote_artwork_enabled.store(enabled, Ordering::Release);
     }
 }

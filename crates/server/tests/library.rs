@@ -573,3 +573,130 @@ async fn remote_artwork_resolves_and_populates_library() {
     }
     state.pool.close().await;
 }
+
+fn json_request(
+    method: &str,
+    path: &str,
+    token: bool,
+    value: serde_json::Value,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("Content-Type", "application/json");
+
+    if token {
+        builder = builder.header("Authorization", format!("Bearer {TOKEN}"));
+    }
+
+    builder.body(Body::from(value.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn artwork_settings_are_authenticated_and_persist_across_restarts() {
+    let (root, fixture_state, _) = fixture().await;
+    fixture_state.pool.close().await;
+    drop(fixture_state);
+
+    let config = Config {
+        media_dir: root.path().join("media"),
+        data_dir: root.path().join("artwork-settings-data"),
+        api_token: TOKEN.into(),
+        remote_artwork: true,
+        ..Default::default()
+    };
+
+    let state = AppState::new(config.clone()).await.unwrap();
+    assert!(state.remote_artwork_is_enabled());
+
+    let router = http::router(state.clone());
+
+    let denied = router
+        .clone()
+        .oneshot(request("GET", "/api/settings/artwork", false))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    let initial = router
+        .clone()
+        .oneshot(request("GET", "/api/settings/artwork", true))
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial: serde_json::Value =
+        serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(initial["use_my_own_artwork"], false);
+    assert_eq!(initial["remote_artwork_enabled"], true);
+
+    let enabled_own = router
+        .clone()
+        .oneshot(json_request(
+            "PUT",
+            "/api/settings/artwork",
+            true,
+            json!({"use_my_own_artwork": true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(enabled_own.status(), StatusCode::OK);
+    let enabled_own: serde_json::Value =
+        serde_json::from_slice(&enabled_own.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(enabled_own["use_my_own_artwork"], true);
+    assert_eq!(enabled_own["remote_artwork_enabled"], false);
+    assert!(!state.remote_artwork_is_enabled());
+
+    drop(router);
+    state.pool.close().await;
+    drop(state);
+
+    let state = AppState::new(config.clone()).await.unwrap();
+    assert!(
+        !state.remote_artwork_is_enabled(),
+        "The saved preference must override the configured default after restart"
+    );
+
+    let router = http::router(state.clone());
+    let saved = router
+        .clone()
+        .oneshot(request("GET", "/api/settings/artwork", true))
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&saved.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(saved["use_my_own_artwork"], true);
+    assert_eq!(saved["remote_artwork_enabled"], false);
+
+    let disabled_own = router
+        .clone()
+        .oneshot(json_request(
+            "PUT",
+            "/api/settings/artwork",
+            true,
+            json!({"use_my_own_artwork": false}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(disabled_own.status(), StatusCode::OK);
+    let disabled_own: serde_json::Value =
+        serde_json::from_slice(&disabled_own.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(disabled_own["use_my_own_artwork"], false);
+    assert_eq!(disabled_own["remote_artwork_enabled"], true);
+    assert!(state.remote_artwork_is_enabled());
+
+    drop(router);
+    state.pool.close().await;
+    drop(state);
+
+    let state = AppState::new(config).await.unwrap();
+    assert!(
+        state.remote_artwork_is_enabled(),
+        "Re-enabling remote artwork must also persist across restart"
+    );
+    state.pool.close().await;
+}

@@ -574,7 +574,9 @@ pub async fn scan(state: &AppState) -> Result<usize> {
             track.id = previous
                 .map(|e| e.id.clone())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            track.artwork_id = match artwork(state, &path, embedded, &hash).await {
+            let extracted_artwork = artwork(state, &path, embedded, &hash).await;
+            let local_artwork = matches!(&extracted_artwork, Ok(Some(_)));
+            track.artwork_id = match extracted_artwork {
                 Ok(Some(value)) => Some(value),
                 Ok(None) => previous.and_then(|e| e.artwork_id.clone()),
                 Err(error) => {
@@ -582,7 +584,7 @@ pub async fn scan(state: &AppState) -> Result<usize> {
                     previous.and_then(|e| e.artwork_id.clone())
                 }
             };
-            Ok((track, key, size, modified, hash, stamp, lyrics_stamp))
+            Ok((track, key, size, modified, hash, stamp, lyrics_stamp, local_artwork))
         }
         .await;
         match result {
@@ -597,13 +599,20 @@ pub async fn scan(state: &AppState) -> Result<usize> {
     }
     let mut tx = state.pool.begin().await?;
     let mut changed = 0;
-    for (track, path, size, modified, hash, stamp, lyrics_stamp) in updates {
+    for (track, path, size, modified, hash, stamp, lyrics_stamp, local_artwork) in updates {
         sqlx::query("INSERT INTO tracks(id,source_path,file_size,modified_ms,content_hash,metadata,artwork_stamp,metadata_version,lyrics_stamp)
             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET source_path=excluded.source_path,
             file_size=excluded.file_size,modified_ms=excluded.modified_ms,content_hash=excluded.content_hash,
             metadata=excluded.metadata,artwork_stamp=excluded.artwork_stamp,metadata_version=excluded.metadata_version,lyrics_stamp=excluded.lyrics_stamp")
             .bind(&track.id).bind(path).bind(size).bind(modified).bind(hash)
             .bind(serde_json::to_string(&track)?).bind(stamp).bind(METADATA_VERSION).bind(lyrics_stamp).execute(&mut *tx).await?;
+
+        if local_artwork {
+            sqlx::query("DELETE FROM remote_artwork_assignments WHERE track_id = ?")
+                .bind(&track.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         changed += 1;
     }
     for (id, stamp) in lyrics_updates {
@@ -614,6 +623,10 @@ pub async fn scan(state: &AppState) -> Result<usize> {
     for entry in existing.values() {
         if !present.contains(&entry.path) && !moved.contains(&entry.id) {
             sqlx::query("DELETE FROM tracks WHERE id=?")
+                .bind(&entry.id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM remote_artwork_assignments WHERE track_id=?")
                 .bind(&entry.id)
                 .execute(&mut *tx)
                 .await?;
@@ -631,7 +644,7 @@ pub async fn scan(state: &AppState) -> Result<usize> {
         let _ = state.events.send(revision);
         tracing::info!(changed, revision, "Library updated");
     }
-    if state.config.remote_artwork {
+    if state.remote_artwork_is_enabled() {
         if let Err(error) = resolve_remote_artwork(state).await {
             tracing::warn!(%error, "Remote artwork resolution deferred");
         }
@@ -892,7 +905,7 @@ async fn fetch_remote_cover(
 }
 
 pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
-    if !state.config.remote_artwork {
+    if !state.remote_artwork_is_enabled() {
         return Ok(0);
     }
 
@@ -959,6 +972,10 @@ async fn resolve_remote_artwork_inner(
         .as_secs() as i64;
 
     for album in missing_albums {
+        if !state.remote_artwork_is_enabled() {
+            break;
+        }
+
         let attempt = sqlx::query(
             "SELECT attempted_at, found, artwork_id FROM remote_artwork_attempts WHERE album_id = ?",
         )
@@ -989,12 +1006,28 @@ async fn resolve_remote_artwork_inner(
                                     tr.artwork_id = Some(art_id.clone());
                                     sqlx::query("UPDATE tracks SET metadata = ? WHERE id = ?")
                                         .bind(serde_json::to_string(&tr)?)
-                                        .bind(tid)
+                                        .bind(&tid)
                                         .execute(&mut *tx)
                                         .await?;
+
+                                    sqlx::query(
+                                        "INSERT INTO remote_artwork_assignments (track_id, artwork_id)
+                                         VALUES (?, ?)
+                                         ON CONFLICT(track_id) DO UPDATE SET artwork_id = excluded.artwork_id"
+                                    )
+                                    .bind(&tid)
+                                    .bind(&art_id)
+                                    .execute(&mut *tx)
+                                    .await?;
+
                                     updated_tracks += 1;
                                 }
                             }
+                        }
+
+                        if !state.remote_artwork_is_enabled() {
+                            tx.rollback().await?;
+                            break;
                         }
 
                         if updated_tracks > 0 {
@@ -1026,7 +1059,14 @@ async fn resolve_remote_artwork_inner(
             "Searching remote artwork fallback"
         );
 
-        match fetch_remote_cover(&client, state, &album.artist, &album.title).await {
+        let remote_result =
+            fetch_remote_cover(&client, state, &album.artist, &album.title).await;
+
+        if !state.remote_artwork_is_enabled() {
+            break;
+        }
+
+        match remote_result {
             Ok(Some(artwork_id)) => {
                 tracing::info!(
                     album = %album.title,
@@ -1052,9 +1092,19 @@ async fn resolve_remote_artwork_inner(
 
                             sqlx::query("UPDATE tracks SET metadata = ? WHERE id = ?")
                                 .bind(updated_meta)
-                                .bind(track_id)
+                                .bind(&track_id)
                                 .execute(&mut *tx)
                                 .await?;
+
+                            sqlx::query(
+                                "INSERT INTO remote_artwork_assignments (track_id, artwork_id)
+                                 VALUES (?, ?)
+                                 ON CONFLICT(track_id) DO UPDATE SET artwork_id = excluded.artwork_id"
+                            )
+                            .bind(&track_id)
+                            .bind(&artwork_id)
+                            .execute(&mut *tx)
+                            .await?;
 
                             updated_tracks += 1;
                         }
@@ -1071,6 +1121,11 @@ async fn resolve_remote_artwork_inner(
                 .bind(&artwork_id)
                 .execute(&mut *tx)
                 .await?;
+
+                if !state.remote_artwork_is_enabled() {
+                    tx.rollback().await?;
+                    break;
+                }
 
                 if updated_tracks > 0 {
                     sqlx::query(
