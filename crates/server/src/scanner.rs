@@ -895,6 +895,37 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
     if !state.config.remote_artwork {
         return Ok(0);
     }
+
+    let mut changed = 0;
+    let result = resolve_remote_artwork_inner(state, &mut changed).await;
+
+    // Publish any changes that committed successfully, even if a later
+    // album failed during this resolver run.
+    if changed > 0 {
+        match crate::db::revision(&state.pool).await {
+            Ok(revision) => {
+                let _ = state.events.send(revision);
+                tracing::info!(changed, revision, "Library updated with remote artwork");
+            }
+            Err(error) if result.is_ok() => return Err(error),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    changed,
+                    "Could not publish the revision after remote artwork updates"
+                );
+            }
+        }
+    }
+
+    result?;
+    Ok(changed)
+}
+
+async fn resolve_remote_artwork_inner(
+    state: &AppState,
+    changed: &mut usize,
+) -> Result<()> {
     let lib = crate::db::library(&state.pool).await?;
     let missing_albums: Vec<Album> = lib
         .albums
@@ -903,7 +934,7 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
         .collect();
 
     if missing_albums.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
 
     let client = match reqwest::Client::builder()
@@ -918,7 +949,7 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "Could not initialize HTTP client for remote artwork");
-            return Ok(0);
+            return Ok(());
         }
     };
 
@@ -926,8 +957,6 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-
-    let mut changed = 0;
 
     for album in missing_albums {
         let attempt = sqlx::query(
@@ -950,9 +979,11 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
                             .fetch_all(&mut *tx)
                             .await?;
                         let mut updated_tracks = 0;
+
                         for r in rows {
                             let tid: String = r.get("id");
                             let mraw: String = r.get("metadata");
+
                             if let Ok(mut tr) = serde_json::from_str::<Track>(&mraw) {
                                 if tr.album_id == album.id && tr.artwork_id.is_none() {
                                     tr.artwork_id = Some(art_id.clone());
@@ -965,15 +996,22 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
                                 }
                             }
                         }
+
                         if updated_tracks > 0 {
                             sqlx::query(
                                 "UPDATE library_state SET revision = revision + 1 WHERE singleton = 1",
                             )
                             .execute(&mut *tx)
                             .await?;
-                            changed += 1;
                         }
+
                         tx.commit().await?;
+
+                        // Count only after the database transaction commits.
+                        if updated_tracks > 0 {
+                            *changed += 1;
+                        }
+
                         continue;
                     }
                 }
@@ -982,29 +1020,42 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
             }
         }
 
-        tracing::info!(album = %album.title, artist = %album.artist, "Searching remote artwork fallback");
+        tracing::info!(
+            album = %album.title,
+            artist = %album.artist,
+            "Searching remote artwork fallback"
+        );
 
         match fetch_remote_cover(&client, state, &album.artist, &album.title).await {
             Ok(Some(artwork_id)) => {
-                tracing::info!(album = %album.title, %artwork_id, "Resolved remote artwork");
+                tracing::info!(
+                    album = %album.title,
+                    %artwork_id,
+                    "Resolved remote artwork"
+                );
+
                 let mut tx = state.pool.begin().await?;
                 let rows = sqlx::query("SELECT id, metadata FROM tracks")
                     .fetch_all(&mut *tx)
                     .await?;
 
                 let mut updated_tracks = 0;
+
                 for row in rows {
                     let track_id: String = row.get("id");
                     let meta_raw: String = row.get("metadata");
+
                     if let Ok(mut track) = serde_json::from_str::<Track>(&meta_raw) {
                         if track.album_id == album.id && track.artwork_id.is_none() {
                             track.artwork_id = Some(artwork_id.clone());
                             let updated_meta = serde_json::to_string(&track)?;
+
                             sqlx::query("UPDATE tracks SET metadata = ? WHERE id = ?")
                                 .bind(updated_meta)
                                 .bind(track_id)
                                 .execute(&mut *tx)
                                 .await?;
+
                             updated_tracks += 1;
                         }
                     }
@@ -1022,15 +1073,26 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
                 .await?;
 
                 if updated_tracks > 0 {
-                    sqlx::query("UPDATE library_state SET revision = revision + 1 WHERE singleton = 1")
-                        .execute(&mut *tx)
-                        .await?;
-                    changed += 1;
+                    sqlx::query(
+                        "UPDATE library_state SET revision = revision + 1 WHERE singleton = 1",
+                    )
+                    .execute(&mut *tx)
+                    .await?;
                 }
+
                 tx.commit().await?;
+
+                if updated_tracks > 0 {
+                    *changed += 1;
+                }
             }
             Ok(None) => {
-                tracing::debug!(album = %album.title, artist = %album.artist, "No remote artwork found");
+                tracing::debug!(
+                    album = %album.title,
+                    artist = %album.artist,
+                    "No remote artwork found"
+                );
+
                 sqlx::query(
                     "INSERT INTO remote_artwork_attempts (album_id, attempted_at, found, artwork_id)
                      VALUES (?, ?, 0, NULL)
@@ -1042,22 +1104,17 @@ pub async fn resolve_remote_artwork(state: &AppState) -> Result<usize> {
                 .await?;
             }
             Err(e) => {
-                tracing::warn!(album = %album.title, error = %e, "Failed remote artwork lookup");
+                tracing::warn!(
+                    album = %album.title,
+                    error = %e,
+                    "Failed remote artwork lookup"
+                );
             }
         }
     }
 
-    if changed > 0 {
-        let revision = crate::db::revision(&state.pool).await?;
-        let _ = state.events.send(revision);
-        tracing::info!(changed, revision, "Library updated with remote artwork");
-    }
-
-    Ok(changed)
+    Ok(())
 }
-
-
-
 #[cfg(test)]
 mod artwork_tests {
     use super::adjacent_cover;
@@ -1095,4 +1152,127 @@ mod artwork_tests {
         assert_eq!(adjacent_cover(&track), None);
         assert!(Path::new(&track).exists() == false);
     }
+
+    #[tokio::test]
+    async fn remote_artwork_publishes_committed_changes_when_a_later_album_fails() {
+        let root = tempdir().unwrap();
+        let media = root.path().join("media");
+        fs::create_dir(&media).unwrap();
+
+        let config = crate::config::Config {
+            media_dir: media,
+            data_dir: root.path().join("data"),
+            api_token: "spatial-test-event-token-123456".into(),
+            remote_artwork: true,
+            ..Default::default()
+        };
+
+        let state = crate::AppState::new(config).await.unwrap();
+
+        // Preload two albums with cached artwork so this test never calls
+        // iTunes, MusicBrainz, or any other external artwork service.
+        for (track_id, album_id, album, artist, artwork_id) in [
+            ("track-a", "album-a", "Album A", "Artist A", "art-a"),
+            ("track-b", "album-b", "Album B", "Artist B", "art-b"),
+        ] {
+            let track = spatial_core::Track {
+                id: track_id.into(),
+                album_id: album_id.into(),
+                title: "Test Track".into(),
+                artist: artist.into(),
+                album_artist: artist.into(),
+                album: album.into(),
+                date: String::new(),
+                disc_number: 1,
+                track_number: 1,
+                duration: 1.0,
+                codec: "eac3".into(),
+                profile: "test".into(),
+                atmos: true,
+                sample_rate: 48000,
+                channels: 6,
+                bitrate: 1,
+                artwork_id: None,
+            };
+
+            sqlx::query(
+                "INSERT INTO tracks (
+                    id, source_path, file_size, modified_ms, content_hash,
+                    metadata, artwork_stamp, metadata_version, lyrics_stamp
+                ) VALUES (?, ?, 1, 1, ?, ?, '', ?, '')",
+            )
+            .bind(track_id)
+            .bind(format!("/virtual/{track_id}.m4a"))
+            .bind(format!("hash-{track_id}"))
+            .bind(serde_json::to_string(&track).unwrap())
+            .bind(super::METADATA_VERSION)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+            fs::write(
+                state.artwork_root.join(format!("{artwork_id}.jpg")),
+                b"cached test artwork",
+            )
+            .unwrap();
+
+            sqlx::query(
+                "INSERT INTO remote_artwork_attempts
+                    (album_id, attempted_at, found, artwork_id)
+                 VALUES (?, 0, 1, ?)",
+            )
+            .bind(album_id)
+            .bind(artwork_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+
+        // The first album can commit. Updating the second album is then
+        // deliberately failed to reproduce an error after a partial success.
+        sqlx::query(
+            "CREATE TRIGGER fail_second_album_update
+             BEFORE UPDATE OF metadata ON tracks
+             WHEN OLD.id = 'track-b'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected second album failure');
+             END;",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let mut events = state.events.subscribe();
+        let result = super::resolve_remote_artwork(&state).await;
+
+        assert!(
+            result.is_err(),
+            "the injected second-album database failure should be returned"
+        );
+        assert_eq!(
+            events.try_recv().unwrap(),
+            1,
+            "the first album's committed revision should still be broadcast"
+        );
+
+        let library = crate::db::library(&state.pool).await.unwrap();
+        assert_eq!(library.revision, 1);
+
+        let first = library
+            .tracks
+            .iter()
+            .find(|track| track.id == "track-a")
+            .unwrap();
+        assert_eq!(first.artwork_id.as_deref(), Some("art-a"));
+
+        let second = library
+            .tracks
+            .iter()
+            .find(|track| track.id == "track-b")
+            .unwrap();
+        assert_eq!(second.artwork_id, None);
+
+        state.pool.close().await;
+    }
+
 }
