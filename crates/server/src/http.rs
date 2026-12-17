@@ -1,4 +1,4 @@
-use crate::{AppState, db};
+use crate::{AppState, LibraryScanStatus, db, scanner};
 use axum::{
     Json, Router,
     body::Body,
@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/library", get(library))
         .route("/api/events", get(events))
+        .route("/api/scan", get(get_scan_status).post(start_scan))
         .route(
             "/api/settings/artwork",
             get(get_artwork_settings).put(update_artwork_settings),
@@ -137,6 +138,50 @@ async fn update_artwork_settings(
         "use_my_own_artwork": update.use_my_own_artwork,
         "remote_artwork_enabled": remote_enabled
     })))
+}
+
+fn scan_status_json(status: &LibraryScanStatus) -> serde_json::Value {
+    match status {
+        LibraryScanStatus::Idle => serde_json::json!({"status": "idle"}),
+        LibraryScanStatus::Running => serde_json::json!({"status": "scanning"}),
+        LibraryScanStatus::Complete { changed } => {
+            serde_json::json!({"status": "complete", "changed": changed})
+        }
+        LibraryScanStatus::Failed { message } => {
+            serde_json::json!({"status": "failed", "message": message})
+        }
+    }
+}
+
+async fn get_scan_status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let status = state.library_scan_status.lock().await;
+    Json(scan_status_json(&status))
+}
+
+async fn start_scan(
+    State(state): State<AppState>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let mut status = state.library_scan_status.lock().await;
+    if matches!(*status, LibraryScanStatus::Running) {
+        return Ok((StatusCode::ACCEPTED, Json(scan_status_json(&status))));
+    }
+
+    *status = LibraryScanStatus::Running;
+    drop(status);
+
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        let next_status = match scanner::scan(&task_state).await {
+            Ok(changed) => LibraryScanStatus::Complete { changed },
+            Err(error) => {
+                tracing::error!(%error, "Requested library scan failed");
+                LibraryScanStatus::Failed { message: error.to_string() }
+            }
+        };
+        *task_state.library_scan_status.lock().await = next_status;
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"status": "scanning"}))))
 }
 
 async fn lyrics(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {

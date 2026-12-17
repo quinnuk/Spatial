@@ -17,6 +17,14 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore, broadcast};
 
+#[derive(Clone, Debug)]
+pub enum LibraryScanStatus {
+    Idle,
+    Running,
+    Complete { changed: usize },
+    Failed { message: String },
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -27,6 +35,7 @@ pub struct AppState {
     pub scan_lock: Arc<Mutex<()>>,
     pub artist_requests: Arc<Semaphore>,
     pub remote_artwork_enabled: Arc<AtomicBool>,
+    pub library_scan_status: Arc<Mutex<LibraryScanStatus>>,
 }
 
 impl AppState {
@@ -49,6 +58,7 @@ impl AppState {
             scan_lock: Arc::new(Mutex::new(())),
             artist_requests: Arc::new(Semaphore::new(3)),
             remote_artwork_enabled: Arc::new(AtomicBool::new(remote_artwork_enabled)),
+            library_scan_status: Arc::new(Mutex::new(LibraryScanStatus::Idle)),
         })
     }
 

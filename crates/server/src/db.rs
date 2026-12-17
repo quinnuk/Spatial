@@ -4,7 +4,7 @@ use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
-use std::{collections::BTreeMap, path::Path, str::FromStr};
+use std::{collections::{BTreeMap, HashMap}, path::Path, str::FromStr};
 
 pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
     tokio::fs::create_dir_all(data_dir).await?;
@@ -56,7 +56,16 @@ pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
                    WHERE key = 'remote_artwork_provenance_migrated') = 0;
         UPDATE app_settings
             SET value = 1
-            WHERE key = 'remote_artwork_provenance_migrated';"
+            WHERE key = 'remote_artwork_provenance_migrated';
+        -- Older versions overwrote local artwork IDs with remote IDs. Clear
+        -- only IDs proven remote so the next scan can re-extract local artwork.
+        UPDATE tracks
+            SET metadata = json_set(metadata, '$.artwork_id', NULL)
+            WHERE EXISTS (
+                SELECT 1 FROM remote_artwork_assignments a
+                WHERE a.track_id = tracks.id
+                  AND json_extract(tracks.metadata, '$.artwork_id') = a.artwork_id
+            );"
     ).execute(&pool).await?;
     // Existing catalogs need one metadata refresh when tag interpretation changes.
     let columns = sqlx::query("PRAGMA table_info(tracks)")
@@ -109,65 +118,34 @@ pub async fn set_remote_artwork_enabled(
     enabled: bool,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    let previous: Option<i64> = sqlx::query_scalar(
+        "SELECT value FROM app_settings WHERE key = 'remote_artwork'"
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let value = if enabled { 1_i64 } else { 0_i64 };
 
     sqlx::query(
         "INSERT INTO app_settings (key, value) VALUES ('remote_artwork', ?) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value"
     )
-    .bind(if enabled { 1_i64 } else { 0_i64 })
+    .bind(value)
     .execute(&mut *tx)
     .await?;
 
-    let mut library_changed = false;
-
-    if !enabled {
-        // Clear only artwork assignments explicitly recorded as remote.
-        // The ID must still match, so a later local replacement is preserved.
-        let rows = sqlx::query(
-            "SELECT t.id, t.metadata, a.artwork_id
-             FROM tracks t
-             JOIN remote_artwork_assignments a ON a.track_id = t.id"
+    let changed = previous != Some(value);
+    if changed {
+        sqlx::query(
+            "UPDATE library_state
+             SET revision = revision + 1
+             WHERE singleton = 1"
         )
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await?;
-
-        for row in rows {
-            let track_id: String = row.get("id");
-            let metadata: String = row.get("metadata");
-            let remote_artwork_id: String = row.get("artwork_id");
-
-            let mut track: Track = serde_json::from_str(&metadata)?;
-
-            if track.artwork_id.as_deref() == Some(remote_artwork_id.as_str()) {
-                track.artwork_id = None;
-
-                sqlx::query("UPDATE tracks SET metadata = ? WHERE id = ?")
-                    .bind(serde_json::to_string(&track)?)
-                    .bind(track_id)
-                    .execute(&mut *tx)
-                    .await?;
-
-                library_changed = true;
-            }
-        }
-
-        sqlx::query("DELETE FROM remote_artwork_assignments")
-            .execute(&mut *tx)
-            .await?;
-
-        if library_changed {
-            sqlx::query(
-                "UPDATE library_state
-                 SET revision = revision + 1
-                 WHERE singleton = 1"
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
     }
 
     tx.commit().await?;
-    Ok(library_changed)
+    Ok(changed)
 }
 
 pub async fn revision(pool: &SqlitePool) -> Result<u64> {
@@ -179,22 +157,46 @@ pub async fn revision(pool: &SqlitePool) -> Result<u64> {
 }
 
 pub async fn library(pool: &SqlitePool) -> Result<Library> {
-    // A read transaction keeps the catalog and revision in the same snapshot.
+    // Base metadata, preference, remote assignments and revision share a snapshot.
     let mut tx = pool.begin().await?;
     let revision: i64 = sqlx::query_scalar("SELECT revision FROM library_state WHERE singleton=1")
         .fetch_one(&mut *tx)
         .await?;
-    let rows = sqlx::query("SELECT metadata FROM tracks")
+    let remote_enabled: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE((SELECT value FROM app_settings WHERE key='remote_artwork'), 0)"
+    )
+    .fetch_one(&mut *tx)
+    .await? != 0;
+    let rows = sqlx::query("SELECT id, metadata FROM tracks")
         .fetch_all(&mut *tx)
         .await?;
+
+    let remote_assignments: HashMap<String, String> = if remote_enabled {
+        sqlx::query("SELECT track_id, artwork_id FROM remote_artwork_assignments")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|row| (row.get("track_id"), row.get("artwork_id")))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     tx.commit().await?;
+
     let mut tracks: Vec<Track> = rows
         .iter()
         .map(|row| serde_json::from_str(row.get::<&str, _>("metadata")))
         .collect::<Result<_, _>>()?;
+    if remote_enabled {
+        for track in &mut tracks {
+            if let Some(remote_id) = remote_assignments.get(&track.id) {
+                track.artwork_id = Some(remote_id.clone());
+            }
+        }
+    }
+
     tracks.sort_by(|a, b| {
-        a.album_artist
-            .to_lowercase()
+        a.album_artist.to_lowercase()
             .cmp(&b.album_artist.to_lowercase())
             .then(a.album.to_lowercase().cmp(&b.album.to_lowercase()))
             .then(a.disc_number.cmp(&b.disc_number))
@@ -203,18 +205,16 @@ pub async fn library(pool: &SqlitePool) -> Result<Library> {
     });
     let mut albums: BTreeMap<String, Album> = BTreeMap::new();
     for track in &tracks {
-        let album = albums
-            .entry(track.album_id.clone())
-            .or_insert_with(|| Album {
-                id: track.album_id.clone(),
-                title: track.album.clone(),
-                artist: track.album_artist.clone(),
-                date: track.date.clone(),
-                track_count: 0,
-                duration: 0.,
-                atmos: true,
-                artwork_id: None,
-            });
+        let album = albums.entry(track.album_id.clone()).or_insert_with(|| Album {
+            id: track.album_id.clone(),
+            title: track.album.clone(),
+            artist: track.album_artist.clone(),
+            date: track.date.clone(),
+            track_count: 0,
+            duration: 0.,
+            atmos: true,
+            artwork_id: None,
+        });
         album.track_count += 1;
         album.duration += track.duration;
         album.atmos &= track.atmos;
@@ -224,16 +224,11 @@ pub async fn library(pool: &SqlitePool) -> Result<Library> {
     }
     let mut albums: Vec<_> = albums.into_values().collect();
     albums.sort_by(|a, b| {
-        a.artist
-            .to_lowercase()
+        a.artist.to_lowercase()
             .cmp(&b.artist.to_lowercase())
             .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
-    Ok(Library {
-        revision: revision as u64,
-        albums,
-        tracks,
-    })
+    Ok(Library { revision: revision as u64, albums, tracks })
 }
 
 pub async fn track(pool: &SqlitePool, id: &str) -> Result<Option<Track>> {
