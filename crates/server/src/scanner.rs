@@ -83,7 +83,7 @@ fn folder_album(path: &Path) -> Option<(String, String, Option<String>)> {
     Some((artist.to_owned(), album, year))
 }
 
-const METADATA_VERSION: i64 = 3;
+pub const METADATA_VERSION: i64 = 3;
 
 fn is_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
