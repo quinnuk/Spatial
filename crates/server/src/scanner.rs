@@ -652,12 +652,16 @@ pub async fn scan(state: &AppState) -> Result<usize> {
         let _ = state.events.send(revision);
         tracing::info!(changed, revision, "Library updated");
     }
+    let mut total_changed = changed;
     if state.remote_artwork_is_enabled() {
-        if let Err(error) = resolve_remote_artwork(state).await {
-            tracing::warn!(%error, "Remote artwork resolution deferred");
+        match resolve_remote_artwork(state).await {
+            Ok(artwork_changed) => total_changed += artwork_changed,
+            Err(error) => {
+                tracing::warn!(%error, "Remote artwork resolution deferred");
+            }
         }
     }
-    Ok(changed)
+    Ok(total_changed)
 }
 
 pub async fn watch(state: AppState) -> Result<()> {
