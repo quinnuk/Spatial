@@ -292,11 +292,48 @@ pub async fn remove_track(
     State(state): State<AppState>,
     Path((id, track_id)): Path<(String, String)>,
 ) -> CollectionResult<Json<UserCollection>> {
-    let mut collection = load_one(&state.pool, &id)
-        .await?
-        .ok_or_else(|| CollectionError::not_found("Collection not found."))?;
-    collection.track_ids.retain(|existing| existing != &track_id);
-    replace_tracks(&state.pool, &id, collection.track_ids).await?;
+    let mut tx = state.pool.begin().await?;
+
+    // Serialize removal and position compaction with concurrent add operations.
+    let collection = sqlx::query(
+        "UPDATE collections SET updated_at = ? WHERE id = ?"
+    )
+    .bind(unix_time())
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    if collection.rows_affected() == 0 {
+        return Err(CollectionError::not_found("Collection not found."));
+    }
+
+    sqlx::query(
+        "DELETE FROM collection_tracks WHERE collection_id = ? AND track_id = ?"
+    )
+    .bind(&id)
+    .bind(&track_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT track_id FROM collection_tracks WHERE collection_id = ? ORDER BY position"
+    )
+    .bind(&id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for (position, remaining_track_id) in remaining.iter().enumerate() {
+        sqlx::query(
+            "UPDATE collection_tracks SET position = ? WHERE collection_id = ? AND track_id = ?"
+        )
+        .bind(position as i64)
+        .bind(&id)
+        .bind(remaining_track_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
     let updated = load_one(&state.pool, &id)
         .await?
         .ok_or_else(|| CollectionError::internal())?;
