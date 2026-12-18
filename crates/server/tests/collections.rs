@@ -361,6 +361,81 @@ async fn collections_and_track_order_survive_reopening_the_server_database() {
     reopened.pool.close().await;
 }
 
+
+#[tokio::test]
+async fn simultaneous_track_adds_keep_both_items_with_unique_positions() {
+    let (_root, state) = fixture().await;
+    add_track(&state, "concurrent-one").await;
+    add_track(&state, "concurrent-two").await;
+    let router = http::router(state.clone());
+
+    let created = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/collections",
+            true,
+            Some(json!({"name": "Concurrent additions"})),
+        ))
+        .await
+        .unwrap();
+    let id = json_body(created).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let first_request = request(
+        "POST",
+        &format!("/api/collections/{id}/tracks"),
+        true,
+        Some(json!({"trackId": "concurrent-one"})),
+    );
+    let second_request = request(
+        "POST",
+        &format!("/api/collections/{id}/tracks"),
+        true,
+        Some(json!({"trackId": "concurrent-two"})),
+    );
+
+    let (first, second) = tokio::join!(
+        router.clone().oneshot(first_request),
+        router.clone().oneshot(second_request)
+    );
+    assert_eq!(first.unwrap().status(), StatusCode::OK);
+    assert_eq!(second.unwrap().status(), StatusCode::OK);
+
+    let response = router
+        .oneshot(request("GET", "/api/collections", true, None))
+        .await
+        .unwrap();
+    let collections = json_body(response).await;
+    let saved = collections
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap();
+    let mut ids = saved["trackIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, vec!["concurrent-one", "concurrent-two"]);
+
+    let positions: Vec<i64> = sqlx::query_scalar(
+        "SELECT position FROM collection_tracks WHERE collection_id = ? ORDER BY position"
+    )
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(positions, vec![0, 1]);
+
+    state.pool.close().await;
+}
+
 #[tokio::test]
 async fn collection_track_order_rejects_duplicates_without_changing_existing_items() {
     let (_root, state) = fixture().await;
