@@ -235,13 +235,53 @@ pub async fn add_track(
     Path(id): Path<String>,
     Json(request): Json<AddTrackRequest>,
 ) -> CollectionResult<Json<UserCollection>> {
-    let mut collection = load_one(&state.pool, &id)
-        .await?
-        .ok_or_else(|| CollectionError::not_found("Collection not found."))?;
-    if !collection.track_ids.iter().any(|track_id| track_id == &request.track_id) {
-        collection.track_ids.push(request.track_id);
-        replace_tracks(&state.pool, &id, collection.track_ids).await?;
+    // Acquire SQLite's write reservation before reading the end position so
+    // concurrent add requests cannot calculate the same append position.
+    let mut tx = state.pool.begin().await?;
+
+    let collection = sqlx::query(
+        "UPDATE collections SET updated_at = ? WHERE id = ?"
+    )
+    .bind(unix_time())
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    if collection.rows_affected() == 0 {
+        return Err(CollectionError::not_found("Collection not found."));
     }
+
+    let track_exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM tracks WHERE id = ?"
+    )
+    .bind(&request.track_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if track_exists.is_none() {
+        return Err(CollectionError::not_found(
+            "Track not found in the Spatial library."
+        ));
+    }
+
+    let next_position: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM collection_tracks WHERE collection_id = ?"
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO collection_tracks (collection_id, track_id, position)
+         VALUES (?, ?, ?)
+         ON CONFLICT(collection_id, track_id) DO NOTHING"
+    )
+    .bind(&id)
+    .bind(&request.track_id)
+    .bind(next_position)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
     let updated = load_one(&state.pool, &id)
         .await?
         .ok_or_else(|| CollectionError::internal())?;
