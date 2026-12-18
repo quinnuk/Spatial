@@ -299,6 +299,68 @@ async fn collection_tracks_can_be_added_removed_and_reordered() {
     state.pool.close().await;
 }
 
+
+#[tokio::test]
+async fn collections_and_track_order_survive_reopening_the_server_database() {
+    let (root, state) = fixture().await;
+    add_track(&state, "persistent-track").await;
+    let router = http::router(state.clone());
+
+    let created = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/collections",
+            true,
+            Some(json!({"name": "Persistent Listening"})),
+        ))
+        .await
+        .unwrap();
+    let id = json_body(created).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let added = router
+        .oneshot(request(
+            "POST",
+            &format!("/api/collections/{id}/tracks"),
+            true,
+            Some(json!({"trackId": "persistent-track"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(added.status(), StatusCode::OK);
+    state.pool.close().await;
+
+    let reopened = AppState::new(Config {
+        media_dir: root.path().join("media"),
+        data_dir: root.path().join("data"),
+        api_token: TOKEN.into(),
+        remote_artwork: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let response = http::router(reopened.clone())
+        .oneshot(request("GET", "/api/collections", true, None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let collections = json_body(response).await;
+    let saved = collections
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap();
+    assert_eq!(saved["name"], "Persistent Listening");
+    assert_eq!(saved["trackIds"], json!(["persistent-track"]));
+
+    reopened.pool.close().await;
+}
+
 #[tokio::test]
 async fn collection_track_order_rejects_duplicates_without_changing_existing_items() {
     let (_root, state) = fixture().await;
