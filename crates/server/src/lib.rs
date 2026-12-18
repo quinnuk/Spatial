@@ -1,5 +1,6 @@
 pub mod artists;
 pub mod config;
+pub mod collections;
 pub mod db;
 pub mod http;
 pub mod lyrics;

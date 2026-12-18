@@ -1,4 +1,4 @@
-use crate::{AppState, db};
+use crate::{AppState, collections, db};
 use axum::{
     Json, Router,
     body::Body,
@@ -51,6 +51,19 @@ impl From<sqlx::Error> for ApiError {
 
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/api/collections", get(collections::list).post(collections::create))
+        .route(
+            "/api/collections/{id}",
+            axum::routing::put(collections::update).delete(collections::delete),
+        )
+        .route(
+            "/api/collections/{id}/tracks",
+            axum::routing::put(collections::set_tracks).post(collections::add_track),
+        )
+        .route(
+            "/api/collections/{id}/tracks/{track_id}",
+            axum::routing::delete(collections::remove_track),
+        )
         .route("/api/library", get(library))
         .route("/api/events", get(events))
         .route("/api/tracks/{id}/playback", post(grant))
@@ -67,7 +80,7 @@ pub fn router(state: AppState) -> Router {
                 Json(serde_json::json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
             }),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
         .with_state(state)
 }
 

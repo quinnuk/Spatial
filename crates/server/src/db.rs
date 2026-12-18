@@ -33,7 +33,29 @@ pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
         );
         CREATE TABLE IF NOT EXISTS artist_artwork_attempts (
             artist_key TEXT PRIMARY KEY, attempted_at INTEGER NOT NULL, found INTEGER NOT NULL, artwork_id TEXT
-        );"
+        );
+        CREATE TABLE IF NOT EXISTS collections (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            artwork_id TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS collection_tracks (
+            collection_id TEXT NOT NULL,
+            track_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (collection_id, track_id)
+        );
+        CREATE INDEX IF NOT EXISTS collection_tracks_order
+            ON collection_tracks(collection_id, position);
+        INSERT OR IGNORE INTO collections
+            (id, name, sort_order, is_default, created_at, updated_at)
+            VALUES
+            ('favourite-atmos-tracks', 'Favourite Atmos Tracks', 0, 1, unixepoch(), unixepoch()),
+            ('concert-sessions', 'Concert Sessions', 1, 1, unixepoch(), unixepoch());"
     ).execute(&pool).await?;
     // Existing catalogs need one metadata refresh when tag interpretation changes.
     let columns = sqlx::query("PRAGMA table_info(tracks)")
