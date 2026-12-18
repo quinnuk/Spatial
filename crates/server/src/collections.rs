@@ -277,8 +277,8 @@ async fn replace_tracks(
     if exists.is_none() {
         return Err(CollectionError::not_found("Collection not found."));
     }
-    if track_ids.len() > 1_000 {
-        return Err(CollectionError::bad_request("A collection cannot contain more than 1,000 tracks."));
+    if track_ids.len() > 2_000 {
+        return Err(CollectionError::bad_request("A collection cannot contain more than 2,000 tracks."));
     }
 
     let unique: HashSet<&str> = track_ids.iter().map(String::as_str).collect();
