@@ -80,7 +80,7 @@ pub fn router(state: AppState) -> Router {
                 Json(serde_json::json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
             }),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024))
         .with_state(state)
 }
 
