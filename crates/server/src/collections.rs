@@ -345,15 +345,6 @@ async fn replace_tracks(
     collection_id: &str,
     track_ids: Vec<String>,
 ) -> CollectionResult<()> {
-    let exists: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM collections WHERE id = ?"
-    )
-    .bind(collection_id)
-    .fetch_optional(pool)
-    .await?;
-    if exists.is_none() {
-        return Err(CollectionError::not_found("Collection not found."));
-    }
     if track_ids.len() > 2_000 {
         return Err(CollectionError::bad_request("A collection cannot contain more than 2,000 tracks."));
     }
@@ -364,6 +355,18 @@ async fn replace_tracks(
     }
 
     let mut tx = pool.begin().await?;
+
+    // Reserve the SQLite write lock before reading or replacing the ordered list.
+    let collection = sqlx::query(
+        "UPDATE collections SET updated_at = ? WHERE id = ?"
+    )
+    .bind(unix_time())
+    .bind(collection_id)
+    .execute(&mut *tx)
+    .await?;
+    if collection.rows_affected() == 0 {
+        return Err(CollectionError::not_found("Collection not found."));
+    }
 
     if !track_ids.is_empty() {
         let placeholders = vec!["?"; track_ids.len()].join(", ");
@@ -395,12 +398,6 @@ async fn replace_tracks(
         .execute(&mut *tx)
         .await?;
     }
-
-    sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
-        .bind(unix_time())
-        .bind(collection_id)
-        .execute(&mut *tx)
-        .await?;
 
     tx.commit().await?;
     Ok(())
