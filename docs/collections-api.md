@@ -101,10 +101,10 @@ Content-Type: application/json
 }
 ```
 
-The supplied array becomes the complete collection order. Every ID must
+The supplied array becomes the complete collection order. The request body limit on the server is 256 KiB. Every ID must
 exist in the current Spatial library; duplicate IDs are rejected. The request
 is applied transactionally, so invalid input leaves the previous list intact.
-A collection can contain up to 1,000 tracks.
+A collection can contain up to 2,000 tracks.
 
 ## Remove a track
 
