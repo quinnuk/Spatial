@@ -380,8 +380,17 @@ async fn audio_analysis(
         ));
     }
 
-    // Spatial metadata is built from the first non-cover audio stream. Persisted global stream
-    // indices keep FFmpeg analysis attached to that same source stream, including video containers.
+    // Media3's selected audio stream is not exposed to this API yet. Refuse multi-audio files
+    // rather than risk visualising a commentary/alternate stream while the receiver plays another.
+    if track.audio_stream_count != 1 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "This file has multiple audio streams; visual analysis is disabled to avoid selecting the wrong one.".into(),
+        ));
+    }
+
+    // Spatial metadata retains the single audio stream's global FFprobe index, including when a
+    // video stream appears before it in the source container.
     let stream_index = track.audio_stream_index.ok_or_else(|| {
         ApiError(
             StatusCode::CONFLICT,
@@ -739,6 +748,7 @@ mod audio_analysis_endpoint_tests {
             sample_rate: 44_100,
             channels: 1,
             bitrate: 705_600,
+            audio_stream_count: 1,
             audio_stream_index: Some(0),
             artwork_id: None,
         };
