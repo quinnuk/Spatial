@@ -18,6 +18,9 @@ pub struct Track {
     pub sample_rate: u32,
     pub channels: u32,
     pub bitrate: u64,
+    /// Global FFprobe stream index used for source-file analysis; absent in legacy metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_stream_index: Option<u32>,
     pub artwork_id: Option<String>,
 }
 
