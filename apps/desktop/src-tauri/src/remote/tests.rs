@@ -55,8 +55,9 @@ fn track(id: &str) -> Track {
         sample_rate: 48000,
         channels: 6,
         bitrate: 768000,
+        audio_stream_count: 1,
         audio_stream_index: Some(0),
-                artwork_id: Some("artwork".into()),
+        artwork_id: Some("artwork".into()),
     }
 }
 
