@@ -54,9 +54,9 @@ Once AtmosPlayer exposes and pins its actual selected stream, this restriction c
 
 ## Shield-side scheduling
 
-The Android client fetches one 5-second window at a time. ProjectM expects PCM input at approximately 44.1 kHz; the client feeds 1,470 samples per 30-fps visualiser tick, selected by the interpolated Media3 playback position.
+The Android client currently fetches one 2-second window at a time (88,200 samples at 44.1 kHz). ProjectM expects PCM input at approximately 44.1 kHz; the client feeds up to 1,470 samples per 30-fps visualiser tick, selected by the interpolated Media3 playback position.
 
-The clock is updated from Media3's reported position and extrapolated between progress updates. A seek or track change invalidates the outstanding window and starts a new request at the new playback position. Pause stops feeding samples; it does not pause or change the main Media3 audio path.
+The clock is updated from Media3's reported position and extrapolated between progress updates. A seek or track change invalidates the outstanding window, cancels and disconnects its HTTP request, and starts a new request at the new playback position. Pause stops feeding samples; it does not pause or change the main Media3 audio path.
 
 The ProjectM API accepts unsigned 8-bit mono waveform samples. ProjectM then performs its own waveform, spectrum and beat analysis for the active MilkDrop preset.
 
