@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use notify::{RecursiveMode, Watcher};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use spatial_core::{Album, Track};
+use spatial_core::Track;
 use sqlx::Row;
 use std::{
     collections::{HashMap, HashSet},
