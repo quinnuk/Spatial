@@ -4,8 +4,8 @@ $downloadRoot = Join-Path $PSScriptRoot 'downloads'
 $extractRoot = Join-Path $downloadRoot 'mpv'
 $binaryRoot = Join-Path $workspaceRoot 'apps/desktop/src-tauri/binaries'
 $archive = Join-Path $downloadRoot 'mpv.7z'
-$url = 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261007/mpv-x86_64-20261007-git-eb0ee10315.7z'
-$expectedHash = '6720298e1c32dc9ee60970db1c94c8170dbf33520e48eb9d3258584835c96f81'
+$url = 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-x86_64-20261210-git-afd386480c.7z'
+$expectedHash = 'f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a'
 
 function Get-RemoteFile {
     param([string]$Uri, [string]$OutFile)
@@ -53,20 +53,20 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot extract mpv archive with Windows tar.' 
 Copy-Item -LiteralPath (Join-Path $extractRoot 'mpv.exe') -Destination (Join-Path $binaryRoot 'mpv-x86_64-pc-windows-msvc.exe') -Force
 $licensePath = Join-Path $extractRoot 'doc/Copyright.txt'
 if (-not (Test-Path -LiteralPath $licensePath)) {
-    $licenseText = Get-RemoteText -Uri 'https://raw.githubusercontent.com/mpv-player/mpv/eb0ee10315/Copyright'
+    $licenseText = Get-RemoteText -Uri 'https://raw.githubusercontent.com/mpv-player/mpv/afd386480c27e8556e9fdef503a9ca82ab754d4f/Copyright'
 } else { $licenseText = Get-Content -LiteralPath $licensePath -Raw }
 Set-Content -LiteralPath (Join-Path $binaryRoot 'mpv-license.txt') -Value $licenseText -Encoding utf8
 foreach ($licenseName in @('GPL','LGPL')) {
-    $fullLicense = Get-RemoteText -Uri "https://raw.githubusercontent.com/mpv-player/mpv/eb0ee10315/LICENSE.$licenseName"
+    $fullLicense = Get-RemoteText -Uri "https://raw.githubusercontent.com/mpv-player/mpv/afd386480c27e8556e9fdef503a9ca82ab754d4f/LICENSE.$licenseName"
     Set-Content -LiteralPath (Join-Path $binaryRoot "mpv-$licenseName.txt") -Value $fullLicense -Encoding utf8
 }
 Set-Content -LiteralPath (Join-Path $binaryRoot 'mpv-source.txt') -Encoding utf8 -Value @"
-Spatial bundles mpv build mpv-x86_64-20261007-git-eb0ee10315.
+Spatial bundles mpv build mpv-x86_64-20261210-git-afd386480c.
 Binary archive: $url
 Archive SHA-256: $expectedHash
-Player source: https://github.com/mpv-player/mpv/tree/eb0ee10315
-Build scripts and dependency source configuration: https://github.com/shinchiro/mpv-winbuild-cmake/tree/20261007
-mpv licensing: https://github.com/mpv-player/mpv/blob/eb0ee10315/Copyright
+Player source: https://github.com/mpv-player/mpv/tree/afd386480c27e8556e9fdef503a9ca82ab754d4f
+Build scripts and dependency source configuration: https://github.com/shinchiro/mpv-winbuild-cmake/tree/20261210
+mpv licensing: https://github.com/mpv-player/mpv/blob/afd386480c27e8556e9fdef503a9ca82ab754d4f/Copyright
 This build is pinned because Spatial relies on --ad=- to disallow PCM fallback.
 For public redistribution, supply the corresponding source for the complete binary
 and its linked dependencies as required by the licenses in this build.
