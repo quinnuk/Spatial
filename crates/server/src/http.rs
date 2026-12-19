@@ -290,6 +290,25 @@ struct AudioAnalysisQuery {
 /// This endpoint is deliberately separate from /api/stream and playback grants. FFmpeg decodes
 /// the original file to unsigned 8-bit mono PCM for the visualiser; no decoded audio is returned
 /// to the receiver or fed into the Media3 playback service.
+fn analysis_stream_index(track: &spatial_core::Track) -> ApiResult<u32> {
+    match track.audio_stream_count {
+        0 => Err(ApiError(
+            StatusCode::CONFLICT,
+            "The library entry needs a metadata refresh before audio analysis.".into(),
+        )),
+        1 => track.audio_stream_index.ok_or_else(|| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "The selected audio stream index is missing from the library entry.".into(),
+            )
+        }),
+        _ => Err(ApiError(
+            StatusCode::CONFLICT,
+            "This file has multiple audio streams; visual analysis is disabled to avoid selecting the wrong one.".into(),
+        )),
+    }
+}
+
 fn validate_analysis_window(
     start_ms: u64,
     duration_ms: u64,
@@ -380,23 +399,9 @@ async fn audio_analysis(
         ));
     }
 
-    // Media3's selected audio stream is not exposed to this API yet. Refuse multi-audio files
+    // Media3's selected audio stream is not exposed to this API yet. Refuse ambiguous files
     // rather than risk visualising a commentary/alternate stream while the receiver plays another.
-    if track.audio_stream_count != 1 {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "This file has multiple audio streams; visual analysis is disabled to avoid selecting the wrong one.".into(),
-        ));
-    }
-
-    // Spatial metadata retains the single audio stream's global FFprobe index, including when a
-    // video stream appears before it in the source container.
-    let stream_index = track.audio_stream_index.ok_or_else(|| {
-        ApiError(
-            StatusCode::CONFLICT,
-            "The library entry needs a metadata refresh before audio analysis.".into(),
-        )
-    })?;
+    let stream_index = analysis_stream_index(&track)?;
     let start_seconds = format!("{:.3}", start_ms as f64 / 1_000.0);
     let duration_seconds = format!("{:.3}", duration_ms as f64 / 1_000.0);
     let stream_map = format!("0:{stream_index}");
@@ -561,6 +566,56 @@ async fn stream(
 mod audio_analysis_tests {
     use super::{validate_analysis_window, ApiError};
     use axum::http::StatusCode;
+
+    fn test_track(audio_stream_count: u32, audio_stream_index: Option<u32>) -> spatial_core::Track {
+        spatial_core::Track {
+            id: "test".into(),
+            album_id: "album".into(),
+            title: "title".into(),
+            artist: "artist".into(),
+            album_artist: "artist".into(),
+            album: "album".into(),
+            date: String::new(),
+            disc_number: 1,
+            track_number: 1,
+            duration: 60.0,
+            codec: "truehd".into(),
+            profile: "Atmos".into(),
+            atmos: true,
+            sample_rate: 48_000,
+            channels: 8,
+            bitrate: 1,
+            audio_stream_count,
+            audio_stream_index,
+            artwork_id: None,
+        }
+    }
+
+    #[test]
+    fn audio_analysis_requires_a_metadata_refresh_for_legacy_entries() {
+        let error = super::analysis_stream_index(&test_track(0, None)).unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1.contains("metadata refresh"));
+    }
+
+    #[test]
+    fn audio_analysis_rejects_multi_stream_files() {
+        let error = super::analysis_stream_index(&test_track(2, Some(0))).unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1.contains("multiple audio streams"));
+    }
+
+    #[test]
+    fn audio_analysis_uses_the_global_stream_index() {
+        assert_eq!(super::analysis_stream_index(&test_track(1, Some(3))).unwrap(), 3);
+    }
+
+    #[test]
+    fn audio_analysis_rejects_a_missing_single_stream_index() {
+        let error = super::analysis_stream_index(&test_track(1, None)).unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert!(error.1.contains("stream index"));
+    }
 
     #[test]
     fn analysis_window_is_capped_at_five_seconds() {
