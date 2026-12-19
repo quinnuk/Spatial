@@ -445,6 +445,12 @@ struct Existing {
     metadata_version: i64,
 }
 
+fn reusable_content_hash(existing: Option<&Existing>, size: i64, modified: i64) -> Option<String> {
+    existing
+        .filter(|previous| previous.size == size && previous.modified == modified)
+        .map(|previous| previous.hash.clone())
+}
+
 pub async fn scan(state: &AppState) -> Result<usize> {
     let _guard = state.scan_lock.lock().await;
     // Abort without deleting catalog entries if a mount is unavailable or traversal fails.
@@ -571,11 +577,9 @@ pub async fn scan(state: &AppState) -> Result<usize> {
             // Metadata-version migrations still need a fresh probe, but an
             // unchanged file at the same path can retain its verified content
             // hash instead of reading the entire media file again.
-            let hash = match existing.get(&key) {
-                Some(previous) if previous.size == size && previous.modified == modified => {
-                    previous.hash.clone()
-                }
-                _ => digest(&path).await?,
+            let hash = match reusable_content_hash(existing.get(&key), size, modified) {
+                Some(hash) => hash,
+                None => digest(&path).await?,
             };
             if fingerprint(&path).await? != (size, modified) {
                 bail!("File changed while indexing");
@@ -1130,6 +1134,42 @@ mod artwork_tests {
     use super::adjacent_cover;
     use std::{fs, path::Path};
     use tempfile::tempdir;
+
+    fn existing_file(size: i64, modified: i64) -> super::Existing {
+        super::Existing {
+            id: "track-id".into(),
+            path: "/music/track.mkv".into(),
+            size,
+            modified,
+            hash: "verified-existing-hash".into(),
+            cover_stamp: String::new(),
+            lyrics_stamp: String::new(),
+            artwork_id: None,
+            remote_artwork_id: None,
+            metadata_version: super::METADATA_VERSION,
+        }
+    }
+
+    #[test]
+    fn unchanged_file_reuses_its_existing_content_hash() {
+        let previous = existing_file(1024, 123456);
+        assert_eq!(
+            super::reusable_content_hash(Some(&previous), 1024, 123456),
+            Some("verified-existing-hash".into())
+        );
+    }
+
+    #[test]
+    fn changed_file_size_requires_a_fresh_content_hash() {
+        let previous = existing_file(1024, 123456);
+        assert_eq!(super::reusable_content_hash(Some(&previous), 2048, 123456), None);
+    }
+
+    #[test]
+    fn changed_file_modification_time_requires_a_fresh_content_hash() {
+        let previous = existing_file(1024, 123456);
+        assert_eq!(super::reusable_content_hash(Some(&previous), 1024, 123457), None);
+    }
 
     #[test]
     fn adjacent_cover_accepts_a_single_custom_image_filename() {
