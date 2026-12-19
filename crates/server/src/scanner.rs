@@ -234,6 +234,7 @@ pub fn parse_metadata(probe: &Value, path: &Path) -> Result<(Track, Option<u64>)
             sample_rate: number("sample_rate") as u32,
             channels: number("channels") as u32,
             bitrate: number("bit_rate"),
+            audio_stream_count: streams.iter().filter(|stream| stream["codec_type"] == "audio").count() as u32,
             audio_stream_index: audio["index"].as_u64().map(|index| index as u32),
             artwork_id: None,
         },
@@ -1193,6 +1194,7 @@ mod artwork_tests {
                 sample_rate: 48000,
                 channels: 6,
                 bitrate: 1,
+                audio_stream_count: 1,
                 audio_stream_index: Some(0),
                 artwork_id: None,
             };
