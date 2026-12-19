@@ -645,3 +645,175 @@ async fn serve_file(
         .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     Ok(Response::from_parts(parts, Body::new(body)))
 }
+
+
+#[cfg(test)]
+mod audio_analysis_endpoint_tests {
+    use super::router;
+    use crate::{AppState, config::Config};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use http_body_util::BodyExt;
+    use spatial_core::Track;
+    use std::{
+        f64::consts::TAU,
+        fs::File,
+        io::Write,
+        time::UNIX_EPOCH,
+    };
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "spatial-analysis-test-token-123456";
+
+    fn write_test_wave(path: &std::path::Path) {
+        const SAMPLE_RATE: u32 = 44_100;
+        const SAMPLE_COUNT: u32 = 22_050;
+        const DATA_BYTES: u32 = SAMPLE_COUNT * 2;
+        let mut file = File::create(path).unwrap();
+
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + DATA_BYTES).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16_u32.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&SAMPLE_RATE.to_le_bytes()).unwrap();
+        file.write_all(&(SAMPLE_RATE * 2).to_le_bytes()).unwrap();
+        file.write_all(&2_u16.to_le_bytes()).unwrap();
+        file.write_all(&16_u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&DATA_BYTES.to_le_bytes()).unwrap();
+
+        for index in 0..SAMPLE_COUNT {
+            let phase = index as f64 * 440.0 * TAU / SAMPLE_RATE as f64;
+            let sample = (phase.sin() * 8_000.0) as i16;
+            file.write_all(&sample.to_le_bytes()).unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_analysis_returns_bounded_unsigned_pcm_without_touching_stream_route() {
+        let root = tempdir().unwrap();
+        let media = root.path().join("media");
+        let data = root.path().join("data");
+        std::fs::create_dir_all(&media).unwrap();
+        let source = media.join("analysis.wav");
+        write_test_wave(&source);
+
+        let file_metadata = std::fs::metadata(&source).unwrap();
+        let size = file_metadata.len() as i64;
+        let modified_ms = file_metadata
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        let state = AppState::new(Config {
+            media_dir: media,
+            data_dir: data,
+            api_token: TOKEN.into(),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let track = Track {
+            id: "analysis-track".into(),
+            album_id: "analysis-album".into(),
+            title: "Analysis Test".into(),
+            artist: "Spatial Tests".into(),
+            album_artist: "Spatial Tests".into(),
+            album: "Analysis".into(),
+            date: String::new(),
+            disc_number: 1,
+            track_number: 1,
+            duration: 0.5,
+            codec: "pcm_s16le".into(),
+            profile: String::new(),
+            atmos: false,
+            sample_rate: 44_100,
+            channels: 1,
+            bitrate: 705_600,
+            audio_stream_index: Some(0),
+            artwork_id: None,
+        };
+
+        sqlx::query(
+            "INSERT INTO tracks (
+                id, source_path, file_size, modified_ms, content_hash, metadata,
+                artwork_stamp, metadata_version, lyrics_stamp
+             ) VALUES (?, ?, ?, ?, ?, ?, '', 4, '')",
+        )
+        .bind(&track.id)
+        .bind(source.to_string_lossy().as_ref())
+        .bind(size)
+        .bind(modified_ms)
+        .bind("analysis-test-hash")
+        .bind(serde_json::to_string(&track).unwrap())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tracks/analysis-track/analysis?start_ms=0&duration_ms=500")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-spatial-analysis-sample-rate")
+                .unwrap(),
+            "44100"
+        );
+        let pcm = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(pcm.len(), 22_050);
+        assert!(pcm.iter().any(|sample| *sample != 128));
+
+        state.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn analysis_endpoint_rejects_requests_without_the_bearer_token() {
+        let root = tempdir().unwrap();
+        let media = root.path().join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let state = AppState::new(Config {
+            media_dir: media,
+            data_dir: root.path().join("data"),
+            api_token: TOKEN.into(),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tracks/unknown/analysis?start_ms=0&duration_ms=500")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        state.pool.close().await;
+    }
+}
