@@ -1,4 +1,3 @@
-pub mod analysis;
 pub mod artists;
 pub mod config;
 pub mod db;
