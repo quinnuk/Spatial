@@ -623,7 +623,8 @@ mod tests {
             sample_rate: 48000,
             channels: 6,
             bitrate: 0,
-            artwork_id: None,
+            audio_stream_index: Some(0),
+                artwork_id: None,
         };
         let mut player = Player::default();
         player
