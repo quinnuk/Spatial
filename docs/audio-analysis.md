@@ -32,6 +32,8 @@ Accept: application/octet-stream
 
 A successful response is a raw, unsigned 8-bit, mono PCM window at 44,100 samples/second. Response headers identify the sample rate, start time and source stream index. The response is private and is not cached by HTTP intermediaries.
 
+AtmosPlayer currently requests two-second windows (rather than the full five-second API maximum) to reduce response latency and make seeks more responsive. Stale windows are discarded if playback has already passed their end when decoding completes.
+
 - A request is limited to 5 seconds (up to 220,500 PCM bytes).
 - FFmpeg runs with a 20-second timeout.
 - A dedicated semaphore permits one analysis decode at a time.
