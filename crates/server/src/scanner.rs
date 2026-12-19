@@ -1280,3 +1280,83 @@ mod artwork_tests {
     }
 
 }
+
+
+#[cfg(test)]
+mod analysis_stream_metadata_tests {
+    use super::parse_metadata;
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn records_the_global_index_of_a_single_audio_stream() {
+        let probe = json!({
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264"},
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "truehd",
+                    "profile": "Dolby TrueHD + Atmos",
+                    "sample_rate": "48000",
+                    "channels": 8,
+                    "bit_rate": "6000000",
+                    "duration": "120.0"
+                }
+            ],
+            "format": {
+                "duration": "120.0",
+                "tags": {
+                    "title": "Concert",
+                    "artist": "Example Artist",
+                    "album": "Live",
+                    "album_artist": "Example Artist"
+                }
+            }
+        });
+
+        let (track, _) = parse_metadata(&probe, Path::new("concert.mkv")).unwrap();
+        assert_eq!(track.audio_stream_count, 1);
+        assert_eq!(track.audio_stream_index, Some(1));
+        assert!(track.atmos);
+    }
+
+    #[test]
+    fn counts_all_audio_streams_so_ambiguous_sources_can_be_rejected() {
+        let probe = json!({
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "audio",
+                    "codec_name": "truehd",
+                    "profile": "Dolby TrueHD + Atmos",
+                    "sample_rate": "48000",
+                    "channels": 8,
+                    "duration": "120.0"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "dts",
+                    "profile": "DTS",
+                    "sample_rate": "48000",
+                    "channels": 6,
+                    "duration": "120.0"
+                }
+            ],
+            "format": {
+                "duration": "120.0",
+                "tags": {
+                    "title": "Concert",
+                    "artist": "Example Artist",
+                    "album": "Live",
+                    "album_artist": "Example Artist"
+                }
+            }
+        });
+
+        let (track, _) = parse_metadata(&probe, Path::new("concert.mkv")).unwrap();
+        assert_eq!(track.audio_stream_count, 2);
+        assert_eq!(track.audio_stream_index, Some(0));
+    }
+}
