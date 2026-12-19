@@ -59,6 +59,7 @@ pub fn router(state: AppState) -> Router {
             get(get_artwork_settings).put(update_artwork_settings),
         )
         .route("/api/tracks/{id}/playback", post(grant))
+        .route("/api/tracks/{id}/analysis", get(audio_analysis))
         .route("/api/tracks/{id}/lyrics", get(lyrics))
         .route("/api/artwork/{id}", get(artwork))
         .route("/api/artists/artwork", get(artist_portrait))
@@ -275,6 +276,193 @@ async fn grant(
         expires,
         track,
     }))
+}
+
+
+#[derive(Deserialize)]
+struct AudioAnalysisQuery {
+    start_ms: u64,
+    duration_ms: u64,
+}
+
+/// Generate a short, independent PCM analysis window from the indexed source file.
+///
+/// This endpoint is deliberately separate from /api/stream and playback grants. FFmpeg decodes
+/// the original file to unsigned 8-bit mono PCM for the visualiser; no decoded audio is returned
+/// to the receiver or fed into the Media3 playback service.
+async fn audio_analysis(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<AudioAnalysisQuery>,
+) -> ApiResult<Response> {
+    const SAMPLE_RATE: u64 = 44_100;
+    const MAX_WINDOW_MS: u64 = 5_000;
+    const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
+
+    if query.duration_ms == 0 || query.duration_ms > MAX_WINDOW_MS {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Analysis window must be between 1 and 5000 milliseconds.".into(),
+        ));
+    }
+
+    // Only one analysis decode runs at a time. Artwork and original bitstream requests use
+    // separate paths and are not blocked by this permit.
+    let _permit = state.analysis_requests.acquire().await.map_err(|_| {
+        ApiError(StatusCode::SERVICE_UNAVAILABLE, "Audio analysis is unavailable.".into())
+    })?;
+
+    let row = sqlx::query(
+        "SELECT source_path,file_size,modified_ms,metadata FROM tracks WHERE id=?",
+    )
+    .bind(&id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Track not found.".into()))?;
+
+    let track: spatial_core::Track =
+        serde_json::from_str(row.get::<&str, _>("metadata")).map_err(anyhow::Error::from)?;
+    if !track.duration.is_finite() || track.duration <= 0.0 {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Track duration is unavailable for analysis.".into(),
+        ));
+    }
+
+    let track_duration_ms = (track.duration * 1_000.0).floor() as u64;
+    if query.start_ms >= track_duration_ms {
+        return Err(ApiError(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "Analysis start is outside the track.".into(),
+        ));
+    }
+    let duration_ms = query
+        .duration_ms
+        .min(track_duration_ms.saturating_sub(query.start_ms));
+
+    // Apply the same canonical-path and indexed-file fingerprint checks as the signed stream.
+    let source_path = tokio::fs::canonicalize(row.get::<&str, _>("source_path"))
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "Media file unavailable.".into()))?;
+    if !source_path.starts_with(&*state.media_root) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Media path outside configured root.".into(),
+        ));
+    }
+    let metadata = tokio::fs::metadata(&source_path)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let modified_ms = metadata
+        .modified()
+        .map_err(anyhow::Error::from)?
+        .duration_since(UNIX_EPOCH)
+        .map_err(anyhow::Error::from)?
+        .as_millis() as i64;
+    if metadata.len() as i64 != row.get::<i64, _>("file_size")
+        || modified_ms != row.get::<i64, _>("modified_ms")
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "File changed; wait for the library update.".into(),
+        ));
+    }
+
+    // Spatial metadata is built from the first non-cover audio stream. Persisted global stream
+    // indices keep FFmpeg analysis attached to that same source stream, including video containers.
+    let stream_index = track.audio_stream_index.unwrap_or(0);
+    let start_seconds = format!("{:.3}", query.start_ms as f64 / 1_000.0);
+    let duration_seconds = format!("{:.3}", duration_ms as f64 / 1_000.0);
+    let stream_map = format!("0:{stream_index}");
+
+    let result = tokio::time::timeout(
+        PROCESS_TIMEOUT,
+        scanner::process(&state.config.ffmpeg)
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-ss",
+                &start_seconds,
+                "-i",
+            ])
+            .arg(&source_path)
+            .args([
+                "-map",
+                &stream_map,
+                "-vn",
+                "-sn",
+                "-dn",
+                "-t",
+                &duration_seconds,
+                "-ac",
+                "1",
+                "-ar",
+                "44100",
+                "-c:a",
+                "pcm_u8",
+                "-f",
+                "u8",
+                "pipe:1",
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Audio analysis decoding timed out.".into(),
+        )
+    })?
+    .map_err(anyhow::Error::from)?;
+
+    if !result.status.success() {
+        tracing::warn!(
+            track_id = %id,
+            status = %result.status,
+            "FFmpeg could not generate an audio analysis window"
+        );
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This track could not be decoded for visual analysis.".into(),
+        ));
+    }
+
+    // A 5-second mono u8 window is at most 220,500 bytes at 44.1 kHz. Allow one
+    // additional second for container timestamp rounding, but reject unexpected output.
+    let maximum_bytes = MAX_WINDOW_MS * SAMPLE_RATE / 1_000 + SAMPLE_RATE;
+    if result.stdout.len() as u64 > maximum_bytes {
+        return Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            "Audio analysis returned an unexpectedly large window.".into(),
+        ));
+    }
+
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Body::from(result.stdout),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        "x-spatial-analysis-sample-rate",
+        SAMPLE_RATE.to_string().parse().unwrap(),
+    );
+    response.headers_mut().insert(
+        "x-spatial-analysis-start-ms",
+        query.start_ms.to_string().parse().unwrap(),
+    );
+    response.headers_mut().insert(
+        "x-spatial-analysis-stream-index",
+        stream_index.to_string().parse().unwrap(),
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]
