@@ -567,11 +567,19 @@ pub async fn scan(state: &AppState) -> Result<usize> {
                     );
                 }
             }
-            let hash = digest(&path).await?;
+            let key = path.to_string_lossy().into_owned();
+            // Metadata-version migrations still need a fresh probe, but an
+            // unchanged file at the same path can retain its verified content
+            // hash instead of reading the entire media file again.
+            let hash = match existing.get(&key) {
+                Some(previous) if previous.size == size && previous.modified == modified => {
+                    previous.hash.clone()
+                }
+                _ => digest(&path).await?,
+            };
             if fingerprint(&path).await? != (size, modified) {
                 bail!("File changed while indexing");
             }
-            let key = path.to_string_lossy().into_owned();
             let previous = existing.get(&key).or_else(|| {
                 existing.values().find(|e| {
                     e.hash == hash && !present.contains(&e.path) && !moved.contains(&e.id)
