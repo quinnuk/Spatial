@@ -60,6 +60,8 @@ The clock is updated from Media3's reported position and extrapolated between pr
 
 The ProjectM API accepts unsigned 8-bit mono waveform samples. ProjectM then performs its own waveform, spectrum and beat analysis for the active MilkDrop preset.
 
+The pinned ProjectM TV 2.3.57 Android core reports a 576-sample input capacity through `projectm_pcm_get_max_samples()`. Its JNI bridge submits the newest 576 pending samples at each GL frame, even when AtmosPlayer has queued a larger batch (up to 1,470 samples for a 30-fps tick). At 44.1 kHz, 576 samples represent approximately 13.1 ms. This is the renderer's existing analysis-buffer contract; it does not alter, delay or downmix the original HDMI audio. We are retaining that upstream boundary until the actual Shield test establishes whether a different render cadence or sampling strategy is worthwhile.
+
 ## Required verification before deployment
 
 1. Run the Spatial server tests and release build.
