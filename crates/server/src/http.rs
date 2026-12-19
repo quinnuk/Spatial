@@ -290,6 +290,37 @@ struct AudioAnalysisQuery {
 /// This endpoint is deliberately separate from /api/stream and playback grants. FFmpeg decodes
 /// the original file to unsigned 8-bit mono PCM for the visualiser; no decoded audio is returned
 /// to the receiver or fed into the Media3 playback service.
+fn validate_analysis_window(
+    start_ms: u64,
+    duration_ms: u64,
+    track_duration_seconds: f64,
+) -> ApiResult<(u64, u64)> {
+    if duration_ms == 0 || duration_ms > 5_000 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Analysis window must be between 1 and 5000 milliseconds.".into(),
+        ));
+    }
+    if !track_duration_seconds.is_finite() || track_duration_seconds <= 0.0 {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Track duration is unavailable for analysis.".into(),
+        ));
+    }
+
+    let track_duration_ms = (track_duration_seconds * 1_000.0).floor() as u64;
+    if start_ms >= track_duration_ms {
+        return Err(ApiError(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "Analysis start is outside the track.".into(),
+        ));
+    }
+    Ok((
+        start_ms,
+        duration_ms.min(track_duration_ms.saturating_sub(start_ms)),
+    ))
+}
+
 async fn audio_analysis(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -298,13 +329,6 @@ async fn audio_analysis(
     const SAMPLE_RATE: u64 = 44_100;
     const MAX_WINDOW_MS: u64 = 5_000;
     const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
-
-    if query.duration_ms == 0 || query.duration_ms > MAX_WINDOW_MS {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Analysis window must be between 1 and 5000 milliseconds.".into(),
-        ));
-    }
 
     // Only one analysis decode runs at a time. Artwork and original bitstream requests use
     // separate paths and are not blocked by this permit.
@@ -322,23 +346,11 @@ async fn audio_analysis(
 
     let track: spatial_core::Track =
         serde_json::from_str(row.get::<&str, _>("metadata")).map_err(anyhow::Error::from)?;
-    if !track.duration.is_finite() || track.duration <= 0.0 {
-        return Err(ApiError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Track duration is unavailable for analysis.".into(),
-        ));
-    }
-
-    let track_duration_ms = (track.duration * 1_000.0).floor() as u64;
-    if query.start_ms >= track_duration_ms {
-        return Err(ApiError(
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            "Analysis start is outside the track.".into(),
-        ));
-    }
-    let duration_ms = query
-        .duration_ms
-        .min(track_duration_ms.saturating_sub(query.start_ms));
+    let (start_ms, duration_ms) = validate_analysis_window(
+        query.start_ms,
+        query.duration_ms,
+        track.duration,
+    )?;
 
     // Apply the same canonical-path and indexed-file fingerprint checks as the signed stream.
     let source_path = tokio::fs::canonicalize(row.get::<&str, _>("source_path"))
@@ -376,7 +388,7 @@ async fn audio_analysis(
             "The library entry needs a metadata refresh before audio analysis.".into(),
         )
     })?;
-    let start_seconds = format!("{:.3}", query.start_ms as f64 / 1_000.0);
+    let start_seconds = format!("{:.3}", start_ms as f64 / 1_000.0);
     let duration_seconds = format!("{:.3}", duration_ms as f64 / 1_000.0);
     let stream_map = format!("0:{stream_index}");
 
@@ -461,7 +473,7 @@ async fn audio_analysis(
     );
     response.headers_mut().insert(
         "x-spatial-analysis-start-ms",
-        query.start_ms.to_string().parse().unwrap(),
+        start_ms.to_string().parse().unwrap(),
     );
     response.headers_mut().insert(
         "x-spatial-analysis-stream-index",
@@ -533,6 +545,47 @@ async fn stream(
         ));
     }
     serve_file(path, request, false).await
+}
+
+
+#[cfg(test)]
+mod audio_analysis_tests {
+    use super::{validate_analysis_window, ApiError};
+    use axum::http::StatusCode;
+
+    #[test]
+    fn analysis_window_is_capped_at_five_seconds() {
+        let error = validate_analysis_window(0, 5_001, 120.0).unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn analysis_window_rejects_zero_duration() {
+        let error = validate_analysis_window(0, 0, 120.0).unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn analysis_window_clamps_to_track_end() {
+        assert_eq!(
+            validate_analysis_window(9_000, 5_000, 10.0).unwrap(),
+            (9_000, 1_000)
+        );
+    }
+
+    #[test]
+    fn analysis_window_rejects_a_start_past_track_end() {
+        let error = validate_analysis_window(10_000, 1_000, 10.0).unwrap_err();
+        assert_eq!(error.0, StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    #[test]
+    fn analysis_window_rejects_missing_or_invalid_track_duration() {
+        for duration in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let error: ApiError = validate_analysis_window(0, 1_000, duration).unwrap_err();
+            assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+    }
 }
 
 async fn artwork(
