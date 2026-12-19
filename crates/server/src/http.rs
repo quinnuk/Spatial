@@ -370,7 +370,12 @@ async fn audio_analysis(
 
     // Spatial metadata is built from the first non-cover audio stream. Persisted global stream
     // indices keep FFmpeg analysis attached to that same source stream, including video containers.
-    let stream_index = track.audio_stream_index.unwrap_or(0);
+    let stream_index = track.audio_stream_index.ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "The library entry needs a metadata refresh before audio analysis.".into(),
+        )
+    })?;
     let start_seconds = format!("{:.3}", query.start_ms as f64 / 1_000.0);
     let duration_seconds = format!("{:.3}", duration_ms as f64 / 1_000.0);
     let stream_map = format!("0:{stream_index}");
