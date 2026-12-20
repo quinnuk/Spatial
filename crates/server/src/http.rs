@@ -844,13 +844,37 @@ mod audio_analysis_endpoint_tests {
         assert_eq!(
             response
                 .headers()
+                .get("cache-control")
+                .unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(
+            response
+                .headers()
                 .get("x-spatial-analysis-sample-rate")
                 .unwrap(),
             "14400"
         );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-spatial-analysis-start-ms")
+                .unwrap(),
+            "0"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-spatial-analysis-stream-index")
+                .unwrap(),
+            "0"
+        );
         let pcm = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(pcm.len(), 7_200);
-        assert!(pcm.iter().any(|sample| *sample != 128));
+        let minimum = pcm.iter().map(|sample| *sample as u8).min().unwrap();
+        let maximum = pcm.iter().map(|sample| *sample as u8).max().unwrap();
+        assert!(minimum < 128, "expected waveform below unsigned silence midpoint");
+        assert!(maximum > 128, "expected waveform above unsigned silence midpoint");
 
         state.pool.close().await;
     }
