@@ -346,7 +346,7 @@ async fn audio_analysis(
     Path(id): Path<String>,
     Query(query): Query<AudioAnalysisQuery>,
 ) -> ApiResult<Response> {
-    const SAMPLE_RATE: u64 = 44_100;
+    const SAMPLE_RATE: u64 = 14_400;
     const MAX_WINDOW_MS: u64 = 5_000;
     const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -433,7 +433,7 @@ async fn audio_analysis(
                 "-ac",
                 "1",
                 "-ar",
-                "44100",
+                "14400",
                 "-c:a",
                 "pcm_u8",
                 "-f",
@@ -463,7 +463,7 @@ async fn audio_analysis(
         ));
     }
 
-    // A 5-second mono u8 window is at most 220,500 bytes at 44.1 kHz. Allow one
+    // A 5-second mono u8 window is at most 72,000 bytes at 14.4 kHz. Allow one
     // additional second for container timestamp rounding, but reject unexpected output.
     let maximum_bytes = MAX_WINDOW_MS * SAMPLE_RATE / 1_000 + SAMPLE_RATE;
     if result.stdout.len() as u64 > maximum_bytes {
@@ -846,10 +846,10 @@ mod audio_analysis_endpoint_tests {
                 .headers()
                 .get("x-spatial-analysis-sample-rate")
                 .unwrap(),
-            "44100"
+            "14400"
         );
         let pcm = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(pcm.len(), 22_050);
+        assert_eq!(pcm.len(), 7_200);
         assert!(pcm.iter().any(|sample| *sample != 128));
 
         state.pool.close().await;
