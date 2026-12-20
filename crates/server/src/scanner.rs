@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use notify::{RecursiveMode, Watcher};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use spatial_core::{Album, Track};
+use spatial_core::Track;
 use sqlx::Row;
 use std::{
     collections::{HashMap, HashSet},
@@ -83,7 +83,7 @@ fn folder_album(path: &Path) -> Option<(String, String, Option<String>)> {
     Some((artist.to_owned(), album, year))
 }
 
-pub const METADATA_VERSION: i64 = 3;
+pub const METADATA_VERSION: i64 = 4;
 
 fn is_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|extension| {
@@ -234,6 +234,8 @@ pub fn parse_metadata(probe: &Value, path: &Path) -> Result<(Track, Option<u64>)
             sample_rate: number("sample_rate") as u32,
             channels: number("channels") as u32,
             bitrate: number("bit_rate"),
+            audio_stream_count: streams.iter().filter(|stream| stream["codec_type"] == "audio").count() as u32,
+            audio_stream_index: audio["index"].as_u64().map(|index| index as u32),
             artwork_id: None,
         },
         artwork,
@@ -443,6 +445,12 @@ struct Existing {
     metadata_version: i64,
 }
 
+fn reusable_content_hash(existing: Option<&Existing>, size: i64, modified: i64) -> Option<String> {
+    existing
+        .filter(|previous| previous.size == size && previous.modified == modified)
+        .map(|previous| previous.hash.clone())
+}
+
 pub async fn scan(state: &AppState) -> Result<usize> {
     let _guard = state.scan_lock.lock().await;
     // Abort without deleting catalog entries if a mount is unavailable or traversal fails.
@@ -565,11 +573,17 @@ pub async fn scan(state: &AppState) -> Result<usize> {
                     );
                 }
             }
-            let hash = digest(&path).await?;
+            let key = path.to_string_lossy().into_owned();
+            // Metadata-version migrations still need a fresh probe, but an
+            // unchanged file at the same path can retain its verified content
+            // hash instead of reading the entire media file again.
+            let hash = match reusable_content_hash(existing.get(&key), size, modified) {
+                Some(hash) => hash,
+                None => digest(&path).await?,
+            };
             if fingerprint(&path).await? != (size, modified) {
                 bail!("File changed while indexing");
             }
-            let key = path.to_string_lossy().into_owned();
             let previous = existing.get(&key).or_else(|| {
                 existing.values().find(|e| {
                     e.hash == hash && !present.contains(&e.path) && !moved.contains(&e.id)
@@ -1121,6 +1135,42 @@ mod artwork_tests {
     use std::{fs, path::Path};
     use tempfile::tempdir;
 
+    fn existing_file(size: i64, modified: i64) -> super::Existing {
+        super::Existing {
+            id: "track-id".into(),
+            path: "/music/track.mkv".into(),
+            size,
+            modified,
+            hash: "verified-existing-hash".into(),
+            cover_stamp: String::new(),
+            lyrics_stamp: String::new(),
+            artwork_id: None,
+            remote_artwork_id: None,
+            metadata_version: super::METADATA_VERSION,
+        }
+    }
+
+    #[test]
+    fn unchanged_file_reuses_its_existing_content_hash() {
+        let previous = existing_file(1024, 123456);
+        assert_eq!(
+            super::reusable_content_hash(Some(&previous), 1024, 123456),
+            Some("verified-existing-hash".into())
+        );
+    }
+
+    #[test]
+    fn changed_file_size_requires_a_fresh_content_hash() {
+        let previous = existing_file(1024, 123456);
+        assert_eq!(super::reusable_content_hash(Some(&previous), 2048, 123456), None);
+    }
+
+    #[test]
+    fn changed_file_modification_time_requires_a_fresh_content_hash() {
+        let previous = existing_file(1024, 123456);
+        assert_eq!(super::reusable_content_hash(Some(&previous), 1024, 123457), None);
+    }
+
     #[test]
     fn adjacent_cover_accepts_a_single_custom_image_filename() {
         let dir = tempdir().unwrap();
@@ -1192,6 +1242,8 @@ mod artwork_tests {
                 sample_rate: 48000,
                 channels: 6,
                 bitrate: 1,
+                audio_stream_count: 1,
+                audio_stream_index: Some(0),
                 artwork_id: None,
             };
 
@@ -1275,4 +1327,84 @@ mod artwork_tests {
         state.pool.close().await;
     }
 
+}
+
+
+#[cfg(test)]
+mod analysis_stream_metadata_tests {
+    use super::parse_metadata;
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn records_the_global_index_of_a_single_audio_stream() {
+        let probe = json!({
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264"},
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "truehd",
+                    "profile": "Dolby TrueHD + Atmos",
+                    "sample_rate": "48000",
+                    "channels": 8,
+                    "bit_rate": "6000000",
+                    "duration": "120.0"
+                }
+            ],
+            "format": {
+                "duration": "120.0",
+                "tags": {
+                    "title": "Concert",
+                    "artist": "Example Artist",
+                    "album": "Live",
+                    "album_artist": "Example Artist"
+                }
+            }
+        });
+
+        let (track, _) = parse_metadata(&probe, Path::new("concert.mkv")).unwrap();
+        assert_eq!(track.audio_stream_count, 1);
+        assert_eq!(track.audio_stream_index, Some(1));
+        assert!(track.atmos);
+    }
+
+    #[test]
+    fn counts_all_audio_streams_so_ambiguous_sources_can_be_rejected() {
+        let probe = json!({
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "audio",
+                    "codec_name": "truehd",
+                    "profile": "Dolby TrueHD + Atmos",
+                    "sample_rate": "48000",
+                    "channels": 8,
+                    "duration": "120.0"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "dts",
+                    "profile": "DTS",
+                    "sample_rate": "48000",
+                    "channels": 6,
+                    "duration": "120.0"
+                }
+            ],
+            "format": {
+                "duration": "120.0",
+                "tags": {
+                    "title": "Concert",
+                    "artist": "Example Artist",
+                    "album": "Live",
+                    "album_artist": "Example Artist"
+                }
+            }
+        });
+
+        let (track, _) = parse_metadata(&probe, Path::new("concert.mkv")).unwrap();
+        assert_eq!(track.audio_stream_count, 2);
+        assert_eq!(track.audio_stream_index, Some(0));
+    }
 }

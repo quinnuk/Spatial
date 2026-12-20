@@ -34,6 +34,8 @@ pub struct AppState {
     pub events: broadcast::Sender<u64>,
     pub scan_lock: Arc<Mutex<()>>,
     pub artist_requests: Arc<Semaphore>,
+    /// Bounds concurrent FFmpeg analysis work independently from artwork requests.
+    pub analysis_requests: Arc<Semaphore>,
     pub remote_artwork_enabled: Arc<AtomicBool>,
     pub library_scan_status: Arc<Mutex<LibraryScanStatus>>,
 }
@@ -57,6 +59,7 @@ impl AppState {
             events,
             scan_lock: Arc::new(Mutex::new(())),
             artist_requests: Arc::new(Semaphore::new(3)),
+            analysis_requests: Arc::new(Semaphore::new(1)),
             remote_artwork_enabled: Arc::new(AtomicBool::new(remote_artwork_enabled)),
             library_scan_status: Arc::new(Mutex::new(LibraryScanStatus::Idle)),
         })

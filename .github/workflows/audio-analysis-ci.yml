@@ -1,0 +1,41 @@
+name: Audio analysis service CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - feature/audio-analysis-sidecar
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spatial-audio-analysis-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Test and build spatial-server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+          ffmpeg -version
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run spatial-server tests
+        run: cargo test --locked -p spatial-server
+
+      - name: Build spatial-server release
+        run: cargo build --locked --release -p spatial-server
