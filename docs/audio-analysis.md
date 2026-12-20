@@ -16,7 +16,7 @@ The analysis output is data for graphics only. It is never sent to an Android au
 
 ## Why decode on Spatial
 
-Android's MediaExtractor and MediaCodec can decode formats for which the Shield exposes a regular buffer-to-buffer decoder. That is useful for formats such as AAC, FLAC and other ordinary decoded audio. However, NVIDIA's SHIELD product specifications explicitly identify Dolby TrueHD and DTS-HD as HDMI passthrough formats. A passthrough capability does not guarantee that an Android application can request PCM buffers from a MediaCodec decoder for those formats.
+Android's MediaExtractor and MediaCodec can decode formats for which the Shield exposes a regular buffer-to-buffer decoder. That is useful for formats such as AAC, FLAC and other ordinary decoded audio. However, a passthrough capability for Dolby TrueHD and DTS-HD does not guarantee that an Android application can request PCM buffers from a MediaCodec decoder for those formats.
 
 The Spatial server already uses FFmpeg and FFprobe to scan the original music files. Using that decoder for the separate analysis copy avoids adding another native decoder or depending on the Shield's format-specific decoder inventory. ProjectM remains a native renderer on the Shield.
 
@@ -30,11 +30,11 @@ Authorization: Bearer <Spatial API token>
 Accept: application/octet-stream
 ```
 
-A successful response is a raw, unsigned 8-bit, mono PCM window at 44,100 samples/second. Response headers identify the sample rate, start time and source stream index. The response is private and is not cached by HTTP intermediaries.
+A successful response is raw, unsigned 8-bit, mono PCM at **14,400 samples/second**. Response headers identify the sample rate, start time and source stream index. The response is private and is not cached by HTTP intermediaries.
 
-AtmosPlayer currently requests two-second windows (rather than the full five-second API maximum) to reduce response latency and make seeks more responsive. Stale windows are discarded if playback has already passed their end when decoding completes.
+AtmosPlayer currently requests two-second windows (28,800 samples, at most 28,800 bytes) rather than the full five-second API maximum. This reduces response latency and makes seeks more responsive. Stale windows are discarded if playback has already passed their end when decoding completes.
 
-- A request is limited to 5 seconds (up to 220,500 PCM bytes).
+- A request is limited to 5 seconds (72,000 PCM bytes at 14.4 kHz).
 - FFmpeg runs with a 20-second timeout.
 - A dedicated semaphore permits one analysis decode at a time.
 - FFmpeg reads only the selected audio stream and emits PCM to the HTTP response.
@@ -46,7 +46,7 @@ The analysis route is separate from `/api/stream/{id}` and `/api/tracks/{id}/pla
 
 ## Stream selection and safety
 
-Spatial stores the global FFprobe index of the audio stream used to build the track metadata and the number of audio streams in the source file. The metadata version is incremented so older catalogue entries are re-probed.
+Spatial stores the global FFprobe index of the audio stream used to build the track metadata and the number of audio streams in the source file. The metadata version is incremented so older catalogue entries are re-probed. When a file's size and modification time are unchanged, its already-verified content hash is reused; the metadata probe still runs for the version migration.
 
 The current AtmosPlayer Media3 integration does not yet publish its selected audio-stream index to Spatial. Therefore this first implementation deliberately rejects files containing more than one audio stream. It is safer to show no audio-reactive feed than to visualise a commentary or alternate-language stream while the receiver plays a different one.
 
@@ -54,13 +54,17 @@ Once AtmosPlayer exposes and pins its actual selected stream, this restriction c
 
 ## Shield-side scheduling
 
-The Android client currently fetches one 2-second window at a time (88,200 samples at 44.1 kHz). ProjectM expects PCM input at approximately 44.1 kHz; the client feeds up to 1,470 samples per 30-fps visualiser tick, selected by the interpolated Media3 playback position.
+The Android analysis feed uses 14.4 kHz unsigned 8-bit mono samples to fit ProjectM's native 576-sample input capacity without dropping most of each render batch:
 
-The clock is updated from Media3's reported position and extrapolated between progress updates. A seek or track change invalidates the outstanding window, cancels and disconnects its HTTP request, and starts a new request at the new playback position. Pause stops feeding samples; it does not pause or change the main Media3 audio path.
+- 30 fps: 480 samples per render frame.
+- 25 fps: 576 samples per render frame.
+- 60 fps: 240 samples per render frame.
 
-The ProjectM API accepts unsigned 8-bit mono waveform samples. ProjectM then performs its own waveform, spectrum and beat analysis for the active MilkDrop preset.
+The Android client derives its polling interval from the display refresh rate and render-frame divisor. It uses a ceiling interval so polling does not run faster than the renderer: 40 ms at 50 Hz, 34 ms at 60 Hz and 17 ms at 120 Hz. Each poll is bounded to the corresponding sample budget.
 
-The pinned ProjectM TV 2.3.57 Android core reports a 576-sample input capacity through `projectm_pcm_get_max_samples()`. Its JNI bridge submits the newest 576 pending samples at each GL frame, even when AtmosPlayer has queued a larger batch (up to 1,470 samples for a 30-fps tick). At 44.1 kHz, 576 samples represent approximately 13.1 ms. This is the renderer's existing analysis-buffer contract; it does not alter, delay or downmix the original HDMI audio. We are retaining that upstream boundary until the actual Shield test establishes whether a different render cadence or sampling strategy is worthwhile.
+The playback clock is updated from Media3's reported position and extrapolated between progress updates. A seek or track change invalidates the outstanding window, cancels and disconnects its HTTP request, and starts a new request at the new playback position. Pause stops feeding samples; it does not pause or change the main Media3 audio path.
+
+The ProjectM API accepts unsigned 8-bit mono waveform samples. ProjectM then performs its own waveform, spectrum and beat analysis for the active MilkDrop preset. This analysis rate and buffer scheduling affect graphics only; they do not alter, delay or downmix the original HDMI audio.
 
 ## Required verification before deployment
 
