@@ -44,6 +44,13 @@ AtmosPlayer currently requests two-second windows (28,800 samples, at most 28,80
 
 The analysis route is separate from `/api/stream/{id}` and `/api/tracks/{id}/playback`. Neither of those playback routes is modified by this feature.
 
+### ProjectM sample-rate compatibility
+
+The 14.4 kHz output is an AtmosPlayer client scheduling compromise: its pinned ProjectM TV bridge accepts at most 576 PCM samples per rendered frame, which fits 14.4 kHz at 25 fps (or 480 samples at 30 fps). It is not a claim that 14.4 kHz is ProjectM's preferred analysis rate.
+
+ProjectM's integration guide says its PCM API does not carry sample-frequency metadata, is optimized for 44.1 kHz, and can produce unexpected beat-detection or spectrum behaviour at other sample rates (48 kHz is described as close enough). See the [ProjectM integration guide](https://github.com/projectM-visualizer/projectm/wiki/Integration-Quickstart-Guide). The server returns the requested fixed 14.4 kHz contract; it does not resample to compensate for ProjectM's internal assumptions. The end-to-end Shield test must therefore verify both that PCM reaches the JNI bridge and that bass/mid/treble response is useful. Any higher-rate design must account for the bridge's 576-sample per-frame limit rather than simply changing this endpoint's sample rate.
+
+
 ## Stream selection and safety
 
 Spatial stores the global FFprobe index of the audio stream used to build the track metadata and the number of audio streams in the source file. The metadata version is incremented so older catalogue entries are re-probed. When a file's size and modification time are unchanged, its already-verified content hash is reused; the metadata probe still runs for the version migration.
